@@ -79,7 +79,20 @@ tsdb_series_type_status_t tsdb_lookup_series_type_status(timeseries_db_t *db, co
                                                          timeseries_field_type_e *out_type);
 
 /**
- * @brief Clear the series type cache
+ * @brief Store a (series_id -> type) entry in the series type cache only if
+ *        db->schema_gen still equals expected_gen (checked under
+ *        type_cache_mutex). Prevents unlocked flash scans started before a
+ *        delete or clear_all from poisoning type_cache afterwards.
+ */
+void tsdb_type_cache_store_if_gen(timeseries_db_t *db,
+                                  const unsigned char series_id[16],
+                                  timeseries_field_type_e type,
+                                  uint32_t expected_gen);
+
+/**
+ * @brief Clear the series type cache and advance schema_gen under
+ *        type_cache_mutex so in-flight metadata scans started before flash
+ *        deletion finished cannot repopulate stale entries.
  */
 void tsdb_clear_type_cache(timeseries_db_t *db);
 

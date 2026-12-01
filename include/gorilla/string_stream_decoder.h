@@ -37,8 +37,9 @@ void string_stream_decoder_destroy(StringStreamDecoder *decoder);
  * @brief Read one string from the compressed stream.
  *
  * 1. Reads a 4-byte little-endian length prefix.
- * 2. Allocates a buffer of that length.
- * 3. Reads the string bytes into that buffer.
+ * 2. Allocates a NUL-terminated buffer of length + 1 bytes (or sets *out_data
+ *    to NULL when length is 0).
+ * 3. Reads the string bytes into that buffer and writes '\0' at index length.
  * 4. Returns the pointer and length to the caller.
  *
  * The caller is responsible for `free()`ing `*out_data`.

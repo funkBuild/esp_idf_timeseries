@@ -2062,16 +2062,12 @@ static bool tsdb_type_cache_get(timeseries_db_t* db, const unsigned char series_
   return hit;
 }
 
-// Insert/update a (series_id -> type) mapping. Takes type_cache_mutex
-// internally. A series' type is immutable, so on a full probe window we simply
-// evict the last probe slot rather than silently dropping the entry (which
-// would force a full metadata scan on every future lookup of that series).
-static void tsdb_type_cache_store(timeseries_db_t* db, const unsigned char series_id[16],
-                                  timeseries_field_type_e type) {
-  if (!db->type_cache || db->type_cache_size == 0) {
-    return;
-  }
-  if (db->type_cache_mutex) xSemaphoreTake(db->type_cache_mutex, portMAX_DELAY);
+// Insert/update a (series_id -> type) mapping while type_cache_mutex is held.
+// A series' type is immutable, so on a full probe window we simply evict the
+// last probe slot rather than silently dropping the entry (which would force a
+// full metadata scan on every future lookup of that series).
+static void tsdb_type_cache_store_locked(timeseries_db_t* db, const unsigned char series_id[16],
+                                         timeseries_field_type_e type) {
   size_t idx = hash_series_id(series_id, db->type_cache_size);
   size_t target = (idx + TYPE_CACHE_MAX_PROBE - 1) % db->type_cache_size;  // eviction victim if window full
   for (size_t p = 0; p < TYPE_CACHE_MAX_PROBE; p++) {
@@ -2086,6 +2082,27 @@ static void tsdb_type_cache_store(timeseries_db_t* db, const unsigned char serie
   memcpy(entry->series_id, series_id, 16);
   entry->field_type = (uint8_t)type;
   entry->valid = true;
+}
+
+static void tsdb_type_cache_store(timeseries_db_t* db, const unsigned char series_id[16],
+                                  timeseries_field_type_e type) {
+  if (!db->type_cache || db->type_cache_size == 0) {
+    return;
+  }
+  if (db->type_cache_mutex) xSemaphoreTake(db->type_cache_mutex, portMAX_DELAY);
+  tsdb_type_cache_store_locked(db, series_id, type);
+  if (db->type_cache_mutex) xSemaphoreGive(db->type_cache_mutex);
+}
+
+void tsdb_type_cache_store_if_gen(timeseries_db_t* db, const unsigned char series_id[16],
+                                  timeseries_field_type_e type, uint32_t expected_gen) {
+  if (!db || !series_id || !db->type_cache || db->type_cache_size == 0) {
+    return;
+  }
+  if (db->type_cache_mutex) xSemaphoreTake(db->type_cache_mutex, portMAX_DELAY);
+  if (atomic_load_explicit(&db->schema_gen, memory_order_acquire) == expected_gen) {
+    tsdb_type_cache_store_locked(db, series_id, type);
+  }
   if (db->type_cache_mutex) xSemaphoreGive(db->type_cache_mutex);
 }
 
@@ -2104,11 +2121,15 @@ bool tsdb_lookup_series_type_cached(timeseries_db_t* db, const unsigned char ser
     return true;
   }
 
+  // Snapshot schema_gen BEFORE scanning flash so any delete/clear that
+  // completes during or after this scan invalidates the deferred store.
+  uint32_t gen = atomic_load_explicit(&db->schema_gen, memory_order_acquire);
+
   // Cache miss - do the metadata scan unlocked (it is slow and takes no cache
-  // lock), then publish the result.
+  // lock), then publish the result only if schema_gen has not changed.
   bool found = tsdb_lookup_series_type_in_metadata(db, series_id, out_type);
   if (found) {
-    tsdb_type_cache_store(db, series_id, *out_type);
+    tsdb_type_cache_store_if_gen(db, series_id, *out_type, gen);
   }
   return found;
 }
@@ -2117,8 +2138,11 @@ tsdb_series_type_status_t tsdb_lookup_series_type_status(timeseries_db_t* db, co
                                                          timeseries_field_type_e* out_type) {
   if (!db || !series_id || !out_type) return TSDB_SERIES_TYPE_UNKNOWN;
   if (tsdb_type_cache_get(db, series_id, out_type)) return TSDB_SERIES_TYPE_FOUND;
+  uint32_t gen = atomic_load_explicit(&db->schema_gen, memory_order_acquire);
   tsdb_series_type_status_t status = scan_series_type(db, series_id, out_type);
-  if (status == TSDB_SERIES_TYPE_FOUND) tsdb_type_cache_store(db, series_id, *out_type);
+  if (status == TSDB_SERIES_TYPE_FOUND) {
+    tsdb_type_cache_store_if_gen(db, series_id, *out_type, gen);
+  }
   return status;
 }
 
@@ -2126,11 +2150,15 @@ tsdb_series_type_status_t tsdb_lookup_series_type_status(timeseries_db_t* db, co
  * @brief Clear the type cache (called when metadata changes)
  */
 void tsdb_clear_type_cache(timeseries_db_t* db) {
-  if (db && db->type_cache && db->type_cache_size > 0) {
-    if (db->type_cache_mutex) xSemaphoreTake(db->type_cache_mutex, portMAX_DELAY);
-    memset(db->type_cache, 0, db->type_cache_size * sizeof(series_type_cache_entry_t));
-    if (db->type_cache_mutex) xSemaphoreGive(db->type_cache_mutex);
+  if (!db) {
+    return;
   }
+  if (db->type_cache_mutex) xSemaphoreTake(db->type_cache_mutex, portMAX_DELAY);
+  atomic_fetch_add_explicit(&db->schema_gen, 1, memory_order_acq_rel);
+  if (db->type_cache && db->type_cache_size > 0) {
+    memset(db->type_cache, 0, db->type_cache_size * sizeof(series_type_cache_entry_t));
+  }
+  if (db->type_cache_mutex) xSemaphoreGive(db->type_cache_mutex);
 }
 
 // =============================================================================

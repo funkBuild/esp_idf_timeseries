@@ -1106,9 +1106,12 @@ bool timeseries_clear_all(void) {
 
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Failed to erase partition (err=0x%x)", err);
-    // Describe flash as it is (untouched, or partly erased) again.
+    // Describe flash as it is (untouched, or partly erased) again, and fence
+    // any concurrent type-cache scan that observed pre-erase metadata.
     if (!tsdb_build_page_cache(&s_tsdb)) ESP_LOGE(TAG, "clear_all: page cache rebuild failed");
     tsdb_retired_forget_live(&s_tsdb);
+    tsdb_cache_clear(&s_tsdb);
+    tsdb_clear_type_cache(&s_tsdb);
     if (s_tsdb.flash_write_mutex) {
       xSemaphoreGive(s_tsdb.flash_write_mutex);
     }
@@ -1350,11 +1353,12 @@ static bool delete_measurement_owned(const char* measurement_name) {
   }
   atomic_fetch_add(&s_tsdb.schema_gen, 1);
   bool result = timeseries_delete_by_measurement(&s_tsdb, measurement_name);
-  if (result) {
-    // Invalidate all caches that may reference the deleted measurement's data
-    tsdb_cache_clear(&s_tsdb);        // Series ID cache
-    tsdb_clear_type_cache(&s_tsdb);   // Series type cache
-  }
+  // Invalidate caches even on partial failure (some metadata entries may have
+  // already been soft-deleted) and bump schema_gen under type_cache_mutex via
+  // tsdb_clear_type_cache() so any scan started before flash deletion finished
+  // cannot repopulate type_cache with stale entries.
+  tsdb_cache_clear(&s_tsdb);        // Series ID cache
+  tsdb_clear_type_cache(&s_tsdb);   // Series type cache (+ post-delete schema_gen bump)
   if (s_tsdb.flash_write_mutex) {
     xSemaphoreGive(s_tsdb.flash_write_mutex);
   }
@@ -1381,10 +1385,11 @@ static bool delete_field_owned(const char* measurement_name, const char* field_n
   }
   atomic_fetch_add(&s_tsdb.schema_gen, 1);
   bool result = timeseries_delete_by_measurement_and_field(&s_tsdb, measurement_name, field_name);
+  // Invalidate caches even on partial failure and bump schema_gen under
+  // type_cache_mutex via tsdb_clear_type_cache() after flash deletion finishes.
+  tsdb_cache_clear(&s_tsdb);        // Series ID cache
+  tsdb_clear_type_cache(&s_tsdb);   // Series type cache (+ post-delete schema_gen bump)
   if (result) {
-    // Invalidate all caches that may reference the deleted field's data
-    tsdb_cache_clear(&s_tsdb);        // Series ID cache
-    tsdb_clear_type_cache(&s_tsdb);   // Series type cache
     // Invalidate measurement ID cache for this measurement
     if (s_tsdb.meas_cache) {
       for (int mc = 0; mc < MEAS_ID_CACHE_SIZE; mc++) {

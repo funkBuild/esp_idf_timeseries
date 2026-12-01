@@ -244,36 +244,40 @@ bool string_stream_decoder_get_value(StringStreamDecoder *dec,
   /* Convert from little-endian. */
   uint32_t length = from_little_endian_u32(prefix);
   if (length == 0) {
-    /* An empty string is valid, just return zero-length. */
+    /* An empty string is valid, just return zero-length (matches the
+     * uncompressed path in timeseries_points_iterator.c). */
     *out_data = NULL;
     *out_length = 0;
     return true;
   }
 
-  if (length > TSDB_STRING_MAX_LEN) {
+  size_t str_len = (size_t)length;
+  if (str_len > TSDB_STRING_MAX_LEN || str_len == SIZE_MAX) {
     ESP_LOGE(TAG, "String length %u exceeds maximum %u (corrupt data?)",
              (unsigned int)length, (unsigned int)TSDB_STRING_MAX_LEN);
     return false;
   }
 
-  /* Allocate a buffer to hold the string data. */
-  uint8_t *buf = (uint8_t *)malloc(length);
+  /* Allocate length + 1 bytes and NUL-terminate so callers consuming
+   * string_val.str as a C-string never read past the allocation. */
+  uint8_t *buf = (uint8_t *)malloc(str_len + 1);
   if (!buf) {
     ESP_LOGE(TAG, "OOM for string data of length %u", (unsigned int)length);
     return false;
   }
 
   /* Now read the `length` bytes of string content. */
-  if (!read_uncompressed_bytes(dec, buf, length)) {
+  if (!read_uncompressed_bytes(dec, buf, str_len)) {
     ESP_LOGE(TAG, "Failed to read %u bytes of string data",
              (unsigned int)length);
     free(buf);
     return false;
   }
+  buf[str_len] = '\0';
 
   /* Success! Return them to the caller. */
   *out_data = buf;
-  *out_length = length;
+  *out_length = str_len;
   return true;
 }
 

@@ -159,6 +159,10 @@ void __wrap_tsdb_pagecache_batch_sort(tsdb_page_cache_snapshot_t *batch) {
 
 static _Thread_local TaskHandle_t recycle_task;
 static _Thread_local size_t recycle_offset;
+static _Thread_local bool (*post_read_callback)(size_t offset, const void *buffer, size_t size);
+void tsdb_audit_on_post_read(bool (*callback)(size_t offset, const void *buffer, size_t size)) {
+    post_read_callback = callback;
+}
 void tsdb_audit_recycle_on_read(TaskHandle_t task, size_t offset) {
     recycle_task = task;
     recycle_offset = offset;
@@ -180,6 +184,13 @@ esp_err_t __wrap_esp_partition_read(const esp_partition_t *part, size_t offset,
         // Allow the writer to attempt reuse after query record discovery.
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    return __real_esp_partition_read(part, offset, buffer, size);
+    esp_err_t err = __real_esp_partition_read(part, offset, buffer, size);
+    if (err == ESP_OK && post_read_callback) {
+        bool (*cb)(size_t, const void *, size_t) = post_read_callback;
+        if (cb(offset, buffer, size)) {
+            post_read_callback = NULL;
+        }
+    }
+    return err;
 }
 #endif

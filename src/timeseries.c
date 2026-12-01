@@ -751,12 +751,14 @@ static bool insert_ordered_once(const timeseries_insert_data_t *data, const tsdb
         return false;
       }
 
+      // Successfully indexed - add to cache while still holding
+      // flash_write_mutex so a concurrent delete/clear_all cannot wipe
+      // metadata and series_cache before we insert and get re-poisoned.
+      tsdb_cache_insert_series_id(&s_tsdb, cache_key, series_id);
+
       if (s_tsdb.flash_write_mutex) {
         xSemaphoreGive(s_tsdb.flash_write_mutex);
       }
-
-      // Successfully indexed - add to cache for next time
-      tsdb_cache_insert_series_id(&s_tsdb, cache_key, series_id);
     }
 
     // Gather the array of values for this field
@@ -1096,7 +1098,14 @@ bool timeseries_clear_all(void) {
   // maintenance slot hold no page offsets and do not count), then erase.
   // Readers without a lock are short, so a timeout means something is wrong:
   // fail without erasing rather than erase under a reader.
-  tsdb_pagecache_clear(&s_tsdb);
+  if (!tsdb_pagecache_clear(&s_tsdb)) {
+    ESP_LOGE(TAG, "clear_all: failed to clear page cache (OOM); not erasing");
+    if (s_tsdb.flash_write_mutex) {
+      xSemaphoreGive(s_tsdb.flash_write_mutex);
+    }
+    atomic_store(&s_tsdb.compaction_in_progress, false);
+    return false;
+  }
   esp_err_t err = ESP_ERR_TIMEOUT;
   if (tsdb_epoch_synchronize(&s_tsdb, TSDB_CLEAR_READER_WAIT_MS)) {
     err = esp_partition_erase_range(s_tsdb.partition, 0, s_tsdb.partition->size);

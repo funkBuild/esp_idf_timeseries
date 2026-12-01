@@ -157,6 +157,19 @@ void __wrap_tsdb_pagecache_batch_sort(tsdb_page_cache_snapshot_t *batch) {
     __real_tsdb_pagecache_batch_sort(batch);
 }
 
+static _Thread_local void (*cache_insert_callback)(void);
+void tsdb_audit_on_cache_insert(void (*callback)(void)) { cache_insert_callback = callback; }
+void __real_tsdb_cache_insert_series_id(timeseries_db_t *, const char *, const unsigned char[16]);
+void __wrap_tsdb_cache_insert_series_id(timeseries_db_t *db, const char *key,
+                                        const unsigned char series_id[16]) {
+    if (cache_insert_callback) {
+        void (*cb)(void) = cache_insert_callback;
+        cache_insert_callback = NULL;
+        cb();
+    }
+    __real_tsdb_cache_insert_series_id(db, key, series_id);
+}
+
 static _Thread_local TaskHandle_t recycle_task;
 static _Thread_local size_t recycle_offset;
 static _Thread_local bool (*post_read_callback)(size_t offset, const void *buffer, size_t size);

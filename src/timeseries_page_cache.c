@@ -388,15 +388,17 @@ uint32_t tsdb_pagecache_get_page_size(timeseries_db_t *db,
   return result;
 }
 
-void tsdb_pagecache_clear(timeseries_db_t *db) {
+bool tsdb_pagecache_clear(timeseries_db_t *db) {
   if (!db) {
-    return;
+    return false;
   }
 
   tsdb_page_cache_snapshot_t *empty = tsdb_snapshot_create(0);
-  if (empty) {
-    tsdb_snapshot_swap(db, empty);
+  if (!empty) {
+    return false;
   }
+  tsdb_snapshot_swap(db, empty);
+  return true;
 }
 
 // ---------------------------------------------------------------------------

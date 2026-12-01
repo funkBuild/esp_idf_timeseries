@@ -143,6 +143,13 @@ static bool points_iterator_init_impl(
     bool use_alp = (data_flags & TSDB_FIELDDATA_FLAG_ENCODING_ALP) == 0;
 
     if (use_alp) {
+      if (series_type != TIMESERIES_FIELD_TYPE_FLOAT &&
+          series_type != TIMESERIES_FIELD_TYPE_INT) {
+        ESP_LOGE(TAG, "ALP encoding is invalid for series_type=%d",
+                 (int)series_type);
+        goto fail;
+      }
+
       /* --- ALP decode path --- */
 
       /* Always decode all timestamps (needed for time-range binary search) */

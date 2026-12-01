@@ -12,7 +12,7 @@ bool tsdb_pagecache_remove_entry(timeseries_db_t *db, uint32_t offset);
 uint32_t tsdb_pagecache_get_total_active_size(timeseries_db_t *db);
 uint32_t tsdb_pagecache_get_page_size(timeseries_db_t *db,
                                       uint32_t page_offset);
-void tsdb_pagecache_clear(timeseries_db_t *db);
+bool tsdb_pagecache_clear(timeseries_db_t *db);
 
 // Batch API for compaction: a journal of the compaction's own cache changes
 // (entries = pages it sets, removed_offsets = pages it removes; the last

@@ -563,6 +563,7 @@ bool tsdb_pagecache_restore_entry(tsdb_page_cache_snapshot_t *next, const tsdb_p
 bool tsdb_pagecache_commit_batch(timeseries_db_t *db, tsdb_page_cache_snapshot_t *batch) {
   if (!db || !db->snapshot_mutex || !batch) return false;
   bool ok = false;
+  bool oom = false;
   // Replay onto whatever is live; if it changed meanwhile, replay again. The
   // allocation stays outside snapshot_mutex.
   for (int attempt = 0; attempt < 10 && !ok; attempt++) {
@@ -571,11 +572,28 @@ bool tsdb_pagecache_commit_batch(timeseries_db_t *db, tsdb_page_cache_snapshot_t
     if (!next) {
       tsdb_snapshot_release(base);
       ESP_LOGE(TAG, "OOM publishing compaction batch; keeping the live snapshot");
+      oom = true;
       break;
     }
     ok = tsdb_snapshot_compare_and_swap(db, base, next);
     if (!ok) tsdb_snapshot_release(next);
     tsdb_snapshot_release(base);
+  }
+  if (!ok && !oom) {
+    // Contention fallback: prepare and publish under snapshot_mutex, matching
+    // publish_contended() so concurrent snapshot writers cannot starve commits.
+    xSemaphoreTake(db->snapshot_mutex, portMAX_DELAY);
+    tsdb_page_cache_snapshot_t *old = db->current_snapshot;
+    tsdb_page_cache_snapshot_t *next = tsdb_pagecache_prepare_batch(old, batch, NULL, 0, 0);
+    if (next) {
+      tsdb_retire_diff_locked(db, old, next);
+      db->current_snapshot = next;
+      ok = true;
+    } else {
+      ESP_LOGE(TAG, "OOM publishing compaction batch under contention; keeping the live snapshot");
+    }
+    xSemaphoreGive(db->snapshot_mutex);
+    if (ok) tsdb_snapshot_release(old);
   }
   tsdb_snapshot_release(batch);
   return ok;

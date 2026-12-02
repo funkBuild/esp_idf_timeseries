@@ -571,7 +571,8 @@ static bool page_record_bytes(timeseries_db_t *db, uint32_t offset, uint32_t siz
   *live = *dead = 0;
   if (!timeseries_fielddata_iterator_init_window(db, offset, size, window, 4096, &it)) return false;
   while (timeseries_fielddata_iterator_next(&it, &r)) {
-    uint32_t b = (uint32_t)sizeof(r) + r.record_length;
+    uint32_t b = (uint32_t)sizeof(r) + r.record_length +
+                 ((r.flags & TSDB_FIELDDATA_FLAG_REVISION) ? (uint32_t)sizeof(uint64_t) : 0);
     if (r.flags & TSDB_FIELDDATA_FLAG_DELETED) *live += b;  // bit cleared = deleted
     else *dead += b;
   }
@@ -629,8 +630,9 @@ bool tsdb_reclaim_deleted_held(timeseries_db_t *db, bool rewrite, uint32_t *recl
   if (count) qsort(pages, count, sizeof(*pages), compare_garbage);
   TaskHandle_t previous = exempt_begin(db);
   for (size_t i = 0; ok && i < count; i++) {
+    uint32_t new_size = pages[i].live ? tsdb_round_up_4k((uint32_t)sizeof(hdr) + pages[i].live) : 0;
     if (!timeseries_compact_page_list(db, &pages[i].offset, 1)) continue;  // no room: a later run retries
-    if (reclaimed) *reclaimed += pages[i].size;
+    if (reclaimed && pages[i].size > new_size) *reclaimed += pages[i].size - new_size;
   }
   exempt_end(db, previous);
   if (count) ESP_LOGI(TAG, "Reclaiming deleted records on %zu page(s)", count);
@@ -841,27 +843,31 @@ bool tsdb_clear_space_needed(timeseries_db_t *db) {
                                             (uint64_t)db->partition->size * db->space.max_usage_percent;
 }
 
-bool tsdb_clear_space_held(timeseries_db_t *db) {
-  if (!db || !db->partition || !db->space.drop_oldest) return true;
+static uint64_t clear_space_need(timeseries_db_t *db, uint32_t *out_usable) {
   uint64_t need = 0;
   uint32_t usable = tsdb_usable_free(db);
+  if (out_usable) *out_usable = usable;
   if (db->space.clear_free && usable < db->space.clear_free) need = db->space.clear_free - usable;
   if (db->space.max_usage_percent) {
     uint64_t used = tsdb_pagecache_get_total_active_size(db);
     uint64_t limit = (uint64_t)db->partition->size * db->space.max_usage_percent / 100;
     if (used > limit && used - limit > need) need = used - limit;
   }
+  return need;
+}
+
+bool tsdb_clear_space_held(timeseries_db_t *db) {
+  if (!db || !db->partition || !db->space.drop_oldest) return true;
+  uint32_t usable = 0;
+  uint64_t need = clear_space_need(db, &usable);
   if (!need) return true;
   // Deleted records first: reclaiming them loses no data.
   uint32_t reclaimed = 0;
   (void)tsdb_reclaim_deleted_held(db, true, &reclaimed);
   if (reclaimed) {
     tsdb_epoch_quiesce(db);
-    if (reclaimed >= need) {
-      tsdb_usable_free(db);
-      return true;
-    }
-    need -= reclaimed;
+    need = clear_space_need(db, &usable);
+    if (!need) return true;
   }
   need += TSDB_CLEAR_STEP;
   if (need > db->partition->size) need = db->partition->size;

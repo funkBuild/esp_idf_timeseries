@@ -130,7 +130,7 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
  * @param[in,out] out_list  The resulting intersection is stored here.
  * @param[in]     new_list  The list to intersect with \p out_list.
  */
-static void
+static bool
 intersect_series_id_lists(timeseries_series_id_list_t *out_list,
                           const timeseries_series_id_list_t *new_list);
 
@@ -202,7 +202,10 @@ bool timeseries_query_execute(timeseries_db_t *db,
   /* -------------------------------------------------------------------- */
   if (query->num_fields > 0) {
     for (size_t i = 0; i < query->num_fields; ++i) {
-      tsdb_string_list_append_unique(&fields_to_query, query->field_names[i]);
+      if (!tsdb_string_list_append_unique(&fields_to_query, query->field_names[i])) {
+        ESP_LOGE(TAG, "Out of memory adding field '%s' to query", query->field_names[i]);
+        goto cleanup;
+      }
     }
   }
   if (query->num_tags > 0) {
@@ -230,9 +233,15 @@ bool timeseries_query_execute(timeseries_db_t *db,
   if (query->num_tags > 0) {
     for (size_t i = 0; i < query->num_tags; ++i) {
       if (i == 0) {
-        tsdb_series_id_list_copy(&matched_series, &tag_series[i]);
+        if (!tsdb_series_id_list_copy(&matched_series, &tag_series[i])) {
+          ESP_LOGE(TAG, "Out of memory copying tag series list");
+          goto cleanup;
+        }
       } else {
-        intersect_series_id_lists(&matched_series, &tag_series[i]);
+        if (!intersect_series_id_lists(&matched_series, &tag_series[i])) {
+          ESP_LOGE(TAG, "Out of memory intersecting tag series lists");
+          goto cleanup;
+        }
       }
     }
     if (matched_series.count == 0) {
@@ -281,7 +290,11 @@ bool timeseries_query_execute(timeseries_db_t *db,
     }
 
     if (query->num_tags > 0) {
-      intersect_series_id_lists(&field_series_f, &matched_series);
+      if (!intersect_series_id_lists(&field_series_f, &matched_series)) {
+        ESP_LOGE(TAG, "Out of memory intersecting field and tag series lists");
+        tsdb_series_id_list_free(&field_series_f);
+        goto cleanup;
+      }
     }
     if (field_series_f.count == 0) {
       tsdb_series_id_list_free(&field_series_f);
@@ -680,16 +693,16 @@ static int cmp_series_id_asc(const void *a, const void *b) {
                 ((const timeseries_series_id_t *)b)->bytes, 16);
 }
 
-static void
+static bool
 intersect_series_id_lists(timeseries_series_id_list_t *out,
                           const timeseries_series_id_list_t *other) {
   if (!out || !other)
-    return;
+    return false;
 
   /* Trivial early exit */
   if (out->count == 0 || other->count == 0) {
     tsdb_series_id_list_clear(out);
-    return;
+    return true;
   }
 
   /* Sort both lists in-place (16 B keys; qsort is fine for ≤1k) */
@@ -707,7 +720,7 @@ intersect_series_id_lists(timeseries_series_id_list_t *out,
     if (!tmp) {
       ESP_LOGE(TAG, "OOM in intersect_series_id_lists (%zu entries)", other->count);
       tsdb_series_id_list_clear(out);
-      return;
+      return false;
     }
     tmp_on_heap = true;
   }
@@ -718,11 +731,16 @@ intersect_series_id_lists(timeseries_series_id_list_t *out,
   timeseries_series_id_list_t result;
   tsdb_series_id_list_init(&result);
 
+  bool ok = true;
   size_t i = 0, j = 0;
   while (i < out->count && j < other->count) {
     int cmp = memcmp(out->ids[i].bytes, tmp[j].bytes, 16);
     if (cmp == 0) { /* match */
-      tsdb_series_id_list_append(&result, out->ids[i].bytes);
+      if (!tsdb_series_id_list_append(&result, out->ids[i].bytes)) {
+        ESP_LOGE(TAG, "OOM appending intersection result");
+        ok = false;
+        break;
+      }
       ++i;
       ++j;
     } else if (cmp < 0) {
@@ -736,8 +754,12 @@ intersect_series_id_lists(timeseries_series_id_list_t *out,
 
   /* Replace 'out' with the intersection */
   tsdb_series_id_list_clear(out);
-  tsdb_series_id_list_copy(out, &result);
+  if (ok && !tsdb_series_id_list_copy(out, &result)) {
+    ESP_LOGE(TAG, "OOM copying intersection result");
+    ok = false;
+  }
   tsdb_series_id_list_free(&result);
+  return ok;
 }
 
 /**
@@ -799,13 +821,15 @@ static size_t query_open_record_iters(timeseries_db_t *db,
                                       timeseries_points_iterator_t *pit_batch,
                                       timeseries_points_iterator_t **sub_iters,
                                       bool *complete) {
+  const uint64_t start_bound = query->start_ms > 0 ? (uint64_t)query->start_ms : 0;
+  const uint64_t end_bound = query->end_ms > 0 ? (uint64_t)query->end_ms : 0;
   size_t idx = 0;
   for (size_t ri = 0; ri < srl->count; ri++) {
     field_record_info_t *rec = &srl->records[ri];
     timeseries_points_iterator_t *pit = &pit_batch[ri];
     bool ok = timeseries_points_iterator_init_range_with_revision(
         db, rec->record_offset, rec->record_length,
-        rec->record_count, field_type, rec->data_flags, pit, query->start_ms, query->end_ms,
+        rec->record_count, field_type, rec->data_flags, pit, start_bound, end_bound,
         rec->cached_revision ? &rec->revision : NULL);
     if (!ok) { *complete = false; continue; }
     if (!pit->has_revision) {
@@ -845,6 +869,8 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
     ESP_LOGW(TAG, "Invalid input to fetch_series_data");
     return 0;
   }
+  const uint64_t start_bound = query->start_ms > 0 ? (uint64_t)query->start_ms : 0;
+  const uint64_t end_bound = query->end_ms > 0 ? (uint64_t)query->end_ms : 0;
 
   size_t result_capacity = 0; /* local capacity tracker (thread-safe) */
 
@@ -895,8 +921,8 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
         db->l0_usage_cache[usage_slot].offset == page_offset &&
         db->l0_usage_cache[usage_slot].sequence == hdr.sequence_num &&
         db->l0_usage_cache[usage_slot].used <= page_size) {
-      if ((query->start_ms > 0 && db->l0_usage_cache[usage_slot].max_time < query->start_ms) ||
-          (query->end_ms > 0 && db->l0_usage_cache[usage_slot].min_time > query->end_ms))
+      if ((start_bound != 0 && db->l0_usage_cache[usage_slot].max_time < start_bound) ||
+          (end_bound != 0 && db->l0_usage_cache[usage_slot].min_time > end_bound))
         continue;
       page_size = db->l0_usage_cache[usage_slot].used;
     }
@@ -957,8 +983,8 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
       series_record_list_t *srl = series_lookup_find(&srl_tbl, fdh.series_id);
       if (srl) {
         // Skip records entirely outside the query time range
-        if (query->end_ms > 0 && fdh.start_time > (uint64_t)query->end_ms) continue;
-        if (query->start_ms > 0 && fdh.end_time < (uint64_t)query->start_ms) continue;
+        if (end_bound != 0 && fdh.start_time > end_bound) continue;
+        if (start_bound != 0 && fdh.end_time < start_bound) continue;
         records_found++;
         page_records_matched++;
         bool is_compressed = (fdh.flags & TSDB_FIELDDATA_FLAG_COMPRESSED) == 0;
@@ -1177,11 +1203,11 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
               uint64_t ts;
               timeseries_field_value_t val;
               while (timeseries_multi_points_iterator_next(&mpit, &ts, &val)) {
-                if (query->start_ms != 0 && ts < query->start_ms) {
+                if (start_bound != 0 && ts < start_bound) {
                   query_value_release(&val);
                   continue;
                 }
-                if (query->end_ms != 0 && ts > query->end_ms) {
+                if (end_bound != 0 && ts > end_bound) {
                   query_value_release(&val);
                   break;
                 }
@@ -1316,7 +1342,7 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
         /* One window grid for every field (the query start, else the epoch):
          * windows starting at each field's own first sample never lined up,
          * so fields sampled a few ms apart landed in separate rows. */
-        timeseries_multi_series_iterator_align(&ms_iter, query->start_ms > 0 ? (uint64_t)query->start_ms : 0);
+        timeseries_multi_series_iterator_align(&ms_iter, start_bound);
         size_t agg_hint = 0;
         while (true) {
           uint64_t rollup_ts = 0;
@@ -1324,11 +1350,11 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
           if (!timeseries_multi_series_iterator_next(&ms_iter, &rollup_ts, &val_agg))
             break;
 
-          if (query->start_ms != 0 && rollup_ts < query->start_ms) {
+          if (start_bound != 0 && rollup_ts < start_bound) {
             query_value_release(&val_agg);
             continue;
           }
-          if (query->end_ms != 0 && rollup_ts > query->end_ms) {
+          if (end_bound != 0 && rollup_ts > end_bound) {
             query_value_release(&val_agg);
             break;
           }
@@ -1394,9 +1420,13 @@ bool timeseries_query_get_timestamp_range(timeseries_db_t *db,
   *out_max_ms = 0;
   if (out_point_count) *out_point_count = 0;
 
+  query_read_guard_t guard = {.db = db, .held = true};
+  if (db->flash_write_mutex) tsdb_write_lock(db);
+
   // 1. Resolve measurement
   uint32_t measurement_id = 0;
   if (!tsdb_find_measurement_id(db, measurement_name, &measurement_id)) {
+    query_read_unlock(&guard);
     return false;
   }
 
@@ -1406,6 +1436,7 @@ bool timeseries_query_get_timestamp_range(timeseries_db_t *db,
   if (!tsdb_find_all_series_ids_for_measurement(db, measurement_id, &all_series) ||
       all_series.count == 0) {
     tsdb_series_id_list_free(&all_series);
+    query_read_unlock(&guard);
     return false;
   }
 
@@ -1417,6 +1448,7 @@ bool timeseries_query_get_timestamp_range(timeseries_db_t *db,
   id_entry_t *set = calloc(cap, sizeof(id_entry_t));
   if (!set) {
     tsdb_series_id_list_free(&all_series);
+    query_read_unlock(&guard);
     return false;
   }
 
@@ -1434,10 +1466,12 @@ bool timeseries_query_get_timestamp_range(timeseries_db_t *db,
   uint64_t global_max = 0;
   uint32_t total_points = 0;
   bool found_any = false;
+  bool scan_ok = true;
 
   timeseries_page_cache_iterator_t page_iter;
   if (!timeseries_page_cache_iterator_init(db, &page_iter)) {
     free(set);
+    query_read_unlock(&guard);
     return false;
   }
 
@@ -1458,9 +1492,10 @@ bool timeseries_query_get_timestamp_range(timeseries_db_t *db,
     if (data_size > shared_buf_cap) {
       uint8_t *new_buf = realloc(shared_buf, data_size);
       if (!new_buf) {
-        ESP_LOGW(TAG, "realloc(%u) failed for page @0x%08X, skipping",
+        ESP_LOGE(TAG, "OOM: realloc(%u) failed for page @0x%08X",
                  (unsigned int)data_size, (unsigned int)page_offset);
-        continue;
+        scan_ok = false;
+        break;
       }
       shared_buf = new_buf;
       shared_buf_cap = data_size;
@@ -1469,7 +1504,10 @@ bool timeseries_query_get_timestamp_range(timeseries_db_t *db,
     timeseries_fielddata_iterator_t fdata_iter;
     if (!timeseries_fielddata_iterator_init_with_buffer(
             db, page_offset, page_size, shared_buf, shared_buf_cap, &fdata_iter)) {
-      continue;
+      ESP_LOGW(TAG, "Failed to init fielddata_iterator on page @0x%08X",
+               (unsigned int)page_offset);
+      scan_ok = false;
+      break;
     }
 
     timeseries_field_data_header_t fdh;
@@ -1491,14 +1529,19 @@ bool timeseries_query_get_timestamp_range(timeseries_db_t *db,
       if (fdh.end_time > global_max) global_max = fdh.end_time;
       total_points += fdh.record_count;
     }
+    if (fdata_iter.read_error) {
+      scan_ok = false;
+    }
     timeseries_fielddata_iterator_deinit(&fdata_iter);
+    if (!scan_ok) break;
   }
   timeseries_page_cache_iterator_deinit(&page_iter);
+  query_read_unlock(&guard);
   free(shared_buf);
   free(set);
 
-  if (!found_any) {
-    return false;  // no data found
+  if (!scan_ok || !found_any) {
+    return false;  // error or no data found
   }
 
   *out_min_ms = global_min;

@@ -180,12 +180,13 @@ fail:
 }
 
 void tsdb_query_string_free(timeseries_query_t* q) {
+  if (!q) return;
   for (size_t i = 0; i < q->num_tags; ++i) {
-    free((void*)q->tag_keys[i]);
-    free((void*)q->tag_values[i]);
+    if (q->tag_keys) free((void*)q->tag_keys[i]);
+    if (q->tag_values) free((void*)q->tag_values[i]);
   }
   for (size_t i = 0; i < q->num_fields; ++i) {
-    free((void*)q->field_names[i]);
+    if (q->field_names) free((void*)q->field_names[i]);
   }
   free((void*)q->tag_keys);
   free((void*)q->tag_values);

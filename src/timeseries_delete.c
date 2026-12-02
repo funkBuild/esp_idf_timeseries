@@ -289,28 +289,18 @@ bool timeseries_delete_by_measurement(timeseries_db_t* db, const char* measureme
     goto cleanup;
   }
 
-  if (series_to_delete.count == 0) {
-    ESP_LOGW(TAG, "No series found for measurement '%s' - nothing to delete", measurement_name);
-    ok = true;
-    goto cleanup;
-  }
-
-  ESP_LOGI(TAG, "Found %zu series to delete for measurement '%s'", series_to_delete.count, measurement_name);
-
   /* -------------------------------------------------------------------- */
-  /*  3. TODO: Delete the series data and metadata                        */
+  /*  3. Delete series data/metadata (if any) and measurement metadata    */
   /* -------------------------------------------------------------------- */
-  // This is where you would implement the actual deletion logic:
-  // - Delete all data points for each series ID
-  // - Remove series metadata entries
-  // - Remove measurement metadata if no series remain
-  // - Update indexes
-
-  ok = tsdb_series_delete(db, &series_to_delete);
-
-  if (!ok) {
-    ESP_LOGE(TAG, "Failed to delete series data for measurement '%s'", measurement_name);
-    goto cleanup;
+  if (series_to_delete.count > 0) {
+    ESP_LOGI(TAG, "Found %zu series to delete for measurement '%s'", series_to_delete.count, measurement_name);
+    ok = tsdb_series_delete(db, &series_to_delete);
+    if (!ok) {
+      ESP_LOGE(TAG, "Failed to delete series data for measurement '%s'", measurement_name);
+      goto cleanup;
+    }
+  } else {
+    ESP_LOGI(TAG, "No remaining series for measurement '%s' - removing measurement metadata", measurement_name);
   }
 
   ok = tsdb_remove_measurement_from_metadata(db, measurement_name);

@@ -207,3 +207,28 @@ TEST_CASE("twelfth: mutations preserve every pinned snapshot","[twelfth][twelfth
   tsdb_snapshot_release(first);tsdb_snapshot_release(second);free_cache_db(db);
   TEST_ASSERT_TRUE(updated);TEST_ASSERT_TRUE(removed);TEST_ASSERT_TRUE(added);TEST_ASSERT_TRUE(stable);
 }
+
+TEST_CASE("twelfth: commit_batch falls back to mutex after 10 CAS retries", "[twelfth][m43_l32][l32]") {
+  timeseries_db_t *db = cache_db();
+  timeseries_page_header_t h = header();
+  TEST_ASSERT_TRUE(tsdb_pagecache_add_entry(db, 0x1000, &h));
+
+  tsdb_page_cache_snapshot_t *batch = tsdb_pagecache_begin_batch(db);
+  TEST_ASSERT_NOT_NULL(batch);
+  TEST_ASSERT_TRUE(tsdb_pagecache_batch_add(batch, 0x2000, &h));
+
+  cas_failures = releases_after_limit = 0;
+  concurrent_worker = NULL;
+  retry_owner = xTaskGetCurrentTaskHandle();
+  bool committed = tsdb_pagecache_commit_batch(db, batch);
+  retry_owner = NULL;
+
+  tsdb_page_cache_snapshot_t *live = tsdb_snapshot_acquire_current(db);
+  bool has_both = live && contains(live, 0x1000) && contains(live, 0x2000);
+  tsdb_snapshot_release(live);
+  free_cache_db(db);
+
+  TEST_ASSERT_EQUAL_UINT(10, cas_failures);
+  TEST_ASSERT_TRUE_MESSAGE(committed, "commit_batch failed instead of falling back to mutex after 10 CAS retries");
+  TEST_ASSERT_TRUE(has_both);
+}

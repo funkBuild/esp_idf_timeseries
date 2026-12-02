@@ -1975,7 +1975,8 @@ static bool tsdb_visit_meas_series_ids(timeseries_entity_iterator_t* it, const t
   unsigned char* series_ids = malloc(hdr->value_len);
   if (!series_ids) {
     ESP_LOGE(TAG, "Out of memory reading fieldlist series IDs");
-    return true;
+    w->oom = true;
+    return false;
   }
   if (!timeseries_entity_iterator_read_data(it, hdr, key_buf, series_ids)) {
     ESP_LOGW(TAG, "Failed reading fieldlist entry data");
@@ -2021,7 +2022,7 @@ bool tsdb_find_all_series_ids_for_measurement(timeseries_db_t* db, uint32_t meas
     ESP_LOGD(TAG, "No active metadata pages => no series to find.");
     return false;
   }
-  return w.found_any && !w.oom;
+  return !w.oom;
 }
 
 // =============================================================================

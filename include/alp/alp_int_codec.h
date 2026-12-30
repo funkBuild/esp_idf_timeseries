@@ -36,6 +36,9 @@ size_t alp_encode_int(const int64_t *values, size_t count, uint8_t **out);
  */
 bool alp_decode_int(const uint8_t *data, size_t data_len,
                     int64_t *out, size_t count);
+/* The same; on failure *out_of_memory tells whether the input is not to blame. */
+bool alp_decode_int_checked(const uint8_t *data, size_t data_len,
+                            int64_t *out, size_t count, bool *out_of_memory);
 
 #ifdef __cplusplus
 }

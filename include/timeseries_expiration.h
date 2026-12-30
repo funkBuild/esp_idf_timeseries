@@ -13,9 +13,9 @@ extern "C" {
  *        oldest data and triggers compaction.
  *
  * On a full, fragmented partition, where the records straddling the horizon
- * cannot be rewritten for lack of room, the oldest page is dropped first
- * (records of the same series overlapping it go with it), then the run
- * retries; that drop removes whole records rather than at one horizon.
+ * cannot be rewritten for lack of room, the pages written first are dropped
+ * instead (tsdb_drop_oldest()); that removes whole pages rather than at one
+ * horizon.
  *
  * @param db                Pointer to your timeseries database handle.
  * @param usage_threshold   Fraction of total partition size at which to
@@ -34,8 +34,8 @@ bool timeseries_expiration_run(timeseries_db_t *db, float usage_threshold,
  */
 
 /* Expire the oldest data until about bytes_to_free is freed (one horizon).
- * When the trims find no room (a full, fragmented partition), the oldest
- * page is dropped first (tsdb_drop_oldest_page_held) and the run retried. */
+ * When the trims find no room (a full, fragmented partition), the pages written
+ * first are dropped instead. */
 bool tsdb_expire_bytes_held(timeseries_db_t *db, uint32_t bytes_to_free);
 
 /* Reclaim the space of deleted records: pages without live records are
@@ -44,11 +44,14 @@ bool tsdb_expire_bytes_held(timeseries_db_t *db, uint32_t bytes_to_free);
  * allows. *reclaimed: bytes of the pages retired. */
 bool tsdb_reclaim_deleted_held(timeseries_db_t *db, bool rewrite, uint32_t *reclaimed);
 
-/* Free space without allocating: retire the pages left without live
- * records if there are any, else delete every record of the field-data page
- * whose newest point is oldest, with the records of the same series that
- * overlap them in time, and retire the pages left without live records.
- * *dropped: whether any space was freed (false: nothing left to drop). */
+/* Drop the pages written first until the usable free space is `goal` once the
+ * operations running now have ended, at most max_pages. Needs no maintenance
+ * slot, but the caller must not hold flash_write_mutex. False if that was not
+ * reached: a compaction is reading the page whose turn it is (*in_use), or no
+ * other page is left to drop. */
+bool tsdb_drop_oldest(timeseries_db_t *db, uint32_t goal, size_t max_pages, size_t *dropped, bool *in_use);
+
+/* One page only. (Tests take steps of this size.) */
 bool tsdb_drop_oldest_page_held(timeseries_db_t *db, bool *dropped);
 
 /* Background clearing (db->space.drop_oldest): whether usable free space is
@@ -56,9 +59,8 @@ bool tsdb_drop_oldest_page_held(timeseries_db_t *db, bool *dropped);
  * allocation. */
 bool tsdb_clear_space_needed(timeseries_db_t *db);
 /* Make usable free space at least clear_free and usage at most
- * max_usage_percent, plus a step: reclaim deleted records first, then expire
- * the oldest data, and drop the oldest page if that expiration frees
- * nothing. */
+ * max_usage_percent, plus a step: reclaim deleted records first, then drop the
+ * pages written first. True if there is enough space then (without the step). */
 bool tsdb_clear_space_held(timeseries_db_t *db);
 
 #ifdef __cplusplus

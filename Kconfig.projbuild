@@ -82,10 +82,10 @@ menu "ESP IDF Timeseries Configuration"
             config TIMESERIES_WHEN_FULL_DROP_OLDEST
                 bool "Drop the oldest data"
                 help
-                    Keep recording: delete the oldest data to make room. A
-                    background task also clears the oldest data before free
-                    space runs out (TIMESERIES_CLEAR_FREE_KB), so inserts
-                    rarely wait for it.
+                    Keep recording: drop the data written first to make room.
+                    A background task does so before free space runs out
+                    (TIMESERIES_CLEAR_FREE_KB); an insert that finds none all
+                    the same does it itself.
 
             config TIMESERIES_WHEN_FULL_STOP
                 bool "Stop recording"
@@ -120,9 +120,10 @@ menu "ESP IDF Timeseries Configuration"
             range 0 65536
             default 128
             help
-                The background task expires the oldest data when usable free
-                space falls below this. 0 leaves clearing to inserts that
-                find no space. Capped at 1/4 of the partition.
+                The background task drops the data written first when usable
+                free space falls below this. 0 leaves that to inserts that
+                find no space. Raised to 1/16 of the partition (at most
+                256 KB), capped at 1/4 of it.
 
         config TIMESERIES_MAX_USAGE_PERCENT
             int "Expire the oldest data above this usage (%)"
@@ -130,7 +131,7 @@ menu "ESP IDF Timeseries Configuration"
             range 0 99
             default 0
             help
-                The background task also expires the oldest data while more
+                The background task also drops the data written first while more
                 than this share of the partition is used. A fuller partition
                 erases its flash more often; a lower limit trades capacity
                 for flash life. 0 disables the limit.

@@ -18,6 +18,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include <assert.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,10 @@ static const char* TAG = "TimeseriesCompaction";
  */
 #define TSDB_MAX_LEVEL 4
 
+/* Sorting records that were not in time order can make them larger: each point
+ * needs its revision, and mixed times compress less. */
+#define TSDB_SORT_GROWTH(size) ((size) / 4)
+
 /* Most runs of one level in a forced compaction (each merges at most
  * MAX_PAGES_PER_LEVEL pages, and only as many as free space allows). */
 #define TSDB_MAX_RUNS_PER_LEVEL 64
@@ -48,6 +53,9 @@ static const char* TAG = "TimeseriesCompaction";
 
 static bool compact_level_pages(timeseries_db_t* db, uint8_t from_level,
                                 uint8_t to_level, size_t minimum_pages, size_t* selected_count);
+
+static bool merge_pages(timeseries_db_t *db, uint8_t from_level, uint8_t to_level, const tsdb_level_page_t *pages,
+                        size_t page_count, uint32_t clock, uint64_t min_ts);
 
 static bool tsdb_find_level_pages(timeseries_db_t* db, uint8_t source_level, tsdb_level_page_t** out_pages,
                                   size_t* out_count);
@@ -110,6 +118,10 @@ bool timeseries_compact_all_levels(timeseries_db_t* db) {
     uint32_t elapsed_us = (uint32_t)((end_time - start_time) % 1000);
     ESP_LOGI(TAG, "Compaction from level %u to %u took %"PRIu32".%03"PRIu32" ms", from_level, to_level,
              elapsed_ms, elapsed_us);
+
+    // The large pages of the higher levels take long. If a delete waits for
+    // the maintenance slot, they are left for the next run.
+    if (atomic_load(&db->maintenance_waiters)) break;
   }
 
   // Count the highest level for diagnostic logging (non-fatal if it fails)
@@ -169,6 +181,25 @@ bool timeseries_compact_all_levels_force(timeseries_db_t* db) {
   return true;
 }
 
+void tsdb_check_numbers_kept(const tsdb_page_cache_snapshot_t *live, const tsdb_page_cache_snapshot_t *batch,
+                             int level) {
+#if CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE
+  for (size_t i = 0; live && i < batch->count; i++) {
+    const timeseries_page_header_t *page = &batch->entries[i].header;
+    if (level >= 0 && page->field_data_level != level) continue;
+    bool kept = false;
+    for (size_t k = 0; k < live->count && !kept; k++) {
+      const timeseries_page_header_t *old = &live->entries[k].header;
+      kept = old->page_type == TIMESERIES_PAGE_TYPE_FIELD_DATA && live->entries[k].offset != batch->entries[i].offset &&
+             old->field_data_level == page->field_data_level && old->sequence_num == page->sequence_num;
+    }
+    assert(kept);  // a page rewritten within its level needs the number of the old one
+  }
+#else
+  (void)live, (void)batch, (void)level;
+#endif
+}
+
 // A failed compaction gives back everything it reserved: the pages it wrote
 // (journal entries) are marked OBSOLETE on flash, so a restart cannot load
 // them next to their still-ACTIVE sources, and every region it held is
@@ -176,8 +207,10 @@ bool timeseries_compact_all_levels_force(timeseries_db_t* db) {
 static void abandon_compaction_outputs(timeseries_db_t *db, const tsdb_page_cache_snapshot_t *batch) {
   for (size_t i = 0; i < batch->count; i++) {
     uint32_t off = batch->entries[i].offset;
-    (void)tsdb_flash_write_byte(db->partition, off + offsetof(timeseries_page_header_t, page_state),
-                                TIMESERIES_PAGE_STATE_OBSOLETE);
+    // It would come back with a restart. What failed the compaction may still fail.
+    for (int attempt = 0; attempt < TSDB_WRITE_ATTEMPTS; attempt++)
+      if (tsdb_flash_write_byte(db->partition, off + offsetof(timeseries_page_header_t, page_state),
+                                TIMESERIES_PAGE_STATE_OBSOLETE) == ESP_OK) break;
     (void)tsdb_pagecache_remove_entry(db, off);
   }
   // Regions it gave up while running (relocated or released) are OBSOLETE
@@ -185,27 +218,6 @@ static void abandon_compaction_outputs(timeseries_db_t *db, const tsdb_page_cach
   // released earlier may already belong to another writer: leave that alone.
   for (size_t r = 0; r < batch->removed_count; r++)
     (void)tsdb_pagecache_remove_placeholder(db, batch->removed_offsets[r]);
-}
-
-bool tsdb_publish_rewrite_locked(timeseries_db_t *db, tsdb_page_cache_snapshot_t *batch, bool success) {
-  if (!db || !batch) return false;
-  tsdb_page_cache_snapshot_t *base = NULL, *next = NULL;
-  if (success) {
-    base = tsdb_snapshot_acquire_current(db);
-    next = tsdb_pagecache_prepare_batch(base, batch, NULL, 0, 0);
-    success = base && next;
-  }
-  if (success) {
-    tsdb_pagecache_batch_sort(next);
-    // Cannot fail: every other live-cache writer holds flash_write_mutex.
-    success = tsdb_snapshot_compare_and_swap(db, base, next);
-    if (success) next = NULL;
-  }
-  if (!success) abandon_compaction_outputs(db, batch);
-  tsdb_snapshot_release(next);
-  tsdb_snapshot_release(base);
-  tsdb_snapshot_release(batch);
-  return success;
 }
 
 // Retire source pages and publish replacements as one operation for inserts.
@@ -223,6 +235,7 @@ static bool finish_compaction_batch(timeseries_db_t *db, uint8_t from_level,
     uint32_t sources[MAX_PAGES_PER_LEVEL];
     for (size_t i = 0; i < page_count; i++) sources[i] = pages[i].offset;
     base = tsdb_snapshot_acquire_current(db);
+    tsdb_check_numbers_kept(base, batch, from_level);
     // Room for every source to be put back if its flash state cannot change.
     next = tsdb_pagecache_prepare_batch(base, batch, sources, page_count, page_count);
     success = base && next;
@@ -237,6 +250,8 @@ static bool finish_compaction_batch(timeseries_db_t *db, uint8_t from_level,
     success = tsdb_snapshot_compare_and_swap(db, base, next);
     if (success) {
       next = NULL;
+      for (size_t i = 0; from_level == 0 && i < batch->count; i++)  // a level-0 page rewritten in its place
+        if (batch->entries[i].header.field_data_level == 0) atomic_fetch_add(&db->l0_page_count, 1);
     } else {
       ESP_LOGE(TAG, "Live page cache changed during compaction publication");
     }
@@ -272,6 +287,7 @@ static bool compact_level_pages(timeseries_db_t* db, uint8_t from_level,
   // 1) Find all active pages at `from_level`.
   tsdb_level_page_t* pages = NULL;
   size_t page_count = 0;
+  const uint32_t clock = tsdb_pagecache_clock();
   if (!tsdb_find_level_pages(db, from_level, &pages, &page_count)) {
     return false;
   }
@@ -294,6 +310,7 @@ static bool compact_level_pages(timeseries_db_t* db, uint8_t from_level,
     size_t within = 0;
     for (; within < page_count; within++) {
       uint32_t need = from_level ? pages[within].size : pages[within].size / 2;
+      if (from_level && !atomic_load(&db->time_order_known)) need += TSDB_SORT_GROWTH(need);
       if (need > room - total) break;
       total += need;
     }
@@ -308,12 +325,19 @@ static bool compact_level_pages(timeseries_db_t* db, uint8_t from_level,
   }
 
   if (selected_count) *selected_count = page_count;
+  bool success = merge_pages(db, from_level, to_level, pages, page_count, clock, 0);
+  free(pages);
+  return success;
+}
 
+// Merge the points of the pages from min_ts on into new pages of to_level, and
+// retire the old ones. `clock` is that of the page cache when they were found.
+static bool merge_pages(timeseries_db_t *db, uint8_t from_level, uint8_t to_level, const tsdb_level_page_t *pages,
+                        size_t page_count, uint32_t clock, uint64_t min_ts) {
   // Begin a batch snapshot for all cache mutations during compaction
   tsdb_page_cache_snapshot_t* batch = tsdb_pagecache_begin_batch(db);
   if (!batch) {
     ESP_LOGE(TAG, "Failed to begin batch for compaction");
-    free(pages);
     return false;
   }
 
@@ -325,6 +349,15 @@ static bool compact_level_pages(timeseries_db_t* db, uint8_t from_level,
       "compaction_claimed_pages[] must be at least as large as MAX_PAGES_PER_LEVEL");
   if (db->flash_write_mutex) {
     tsdb_write_lock(db);
+  }
+  // An insert that needed space may have dropped one of them meanwhile, and there
+  // may be a new page in its place.
+  size_t still_there = 0;
+  while (still_there < page_count && tsdb_pagecache_same_page(db, pages[still_there].offset, clock)) still_there++;
+  if (still_there < page_count) {
+    if (db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
+    tsdb_snapshot_release(batch);
+    return true;  // the next run takes what is left
   }
   db->active_batch = batch;  // cleared when publication starts
   for (size_t i = 0; i < page_count; i++) {
@@ -344,12 +377,28 @@ static bool compact_level_pages(timeseries_db_t* db, uint8_t from_level,
     xSemaphoreGive(db->flash_write_mutex);
   }
 
-  bool success = tsdb_compact_stream_records(db, pages, page_count, to_level, batch);
+  bool success = tsdb_compact_stream_records(db, pages, page_count, to_level, min_ts, batch);
 
-  success = finish_compaction_batch(db, from_level, pages, page_count, batch, success);
+  return finish_compaction_batch(db, from_level, pages, page_count, batch, success);
+}
 
-  free(pages);
-  return success;
+bool tsdb_sort_page_held(timeseries_db_t *db, uint32_t offset, uint32_t size, uint8_t level, bool *no_room) {
+  // Both the old page and its replacement exist for a while. Neither inserts nor
+  // the oldest data (clear_free, 0 unless it is cleared) may have to make way.
+  const uint32_t usable = tsdb_usable_free(db), need = size + TSDB_SORT_GROWTH(size);
+  const uint32_t keep = db->space.clear_free > db->space.insert_reserve ? db->space.clear_free
+                                                                        : db->space.insert_reserve;
+  *no_room = usable < need || usable - need < keep;
+  if (*no_room) return false;
+  const tsdb_level_page_t page = {.offset = offset, .size = size};
+  return merge_pages(db, level, level, &page, 1, tsdb_pagecache_clock(), 0);
+}
+
+bool tsdb_trim_page_held(timeseries_db_t *db, uint32_t offset, uint32_t size, uint8_t level, uint64_t horizon) {
+  const tsdb_level_page_t page = {.offset = offset, .size = size};
+  const uint32_t before = tsdb_pagecache_clock();
+  return merge_pages(db, level, level, &page, 1, before, horizon) &&
+         !tsdb_pagecache_same_page(db, offset, before);  // it stays if it cannot be marked
 }
 
 bool timeseries_compact_level0_pages(timeseries_db_t* db) {
@@ -478,7 +527,9 @@ static void tsdb_mark_old_level_pages_obsolete(timeseries_db_t* db, uint8_t sour
       hdr.page_state = TIMESERIES_PAGE_STATE_OBSOLETE;
 
       // 4) Write updated header (flash_write_mutex held across the whole loop)
-      err = esp_partition_write(db->partition, pofs, &hdr, sizeof(hdr));
+      err = ESP_FAIL;
+      for (int attempt = 0; err != ESP_OK && attempt < TSDB_WRITE_ATTEMPTS; attempt++)
+        err = esp_partition_write(db->partition, pofs, &hdr, sizeof(hdr));
       if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed marking page @0x%08" PRIx32 " obsolete (err=0x%x)", pofs, err);
         tsdb_pagecache_restore_entry(next, base, pofs);
@@ -488,6 +539,7 @@ static void tsdb_mark_old_level_pages_obsolete(timeseries_db_t* db, uint8_t sour
       // Decrement tracked L0 page count
       if (source_level == 0) {
         atomic_fetch_sub(&db->l0_page_count, 1);
+        tsdb_forget_l0_usage(db, pofs);
       }
 
       ESP_LOGI(TAG, "Removed page @0x%08" PRIx32 " from cache", pofs);
@@ -629,6 +681,9 @@ static bool tsdb_rewrite_page_without_deleted(timeseries_db_t* db, uint32_t old_
   if (total_records > 0) {
     timeseries_page_rewriter_t rewriter;
     memset(&rewriter, 0, sizeof(rewriter));  // Ensure batch_snapshot is NULL (not garbage)
+    // It keeps its place in the order of its level (timeseries_clearing.c).
+    rewriter.place.sequence = tsdb_page_number(&hdr);
+    rewriter.place.in_order = hdr.order_mark == TSDB_PAGE_IN_ORDER;
     if (!timeseries_page_rewriter_start(db, level, total_data_size, &rewriter)) {
       ESP_LOGE(TAG, "Failed to initialize page rewriter");
 
@@ -673,6 +728,11 @@ static bool tsdb_rewrite_page_without_deleted(timeseries_db_t* db, uint32_t old_
 
       return false;
     }
+#if CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE
+    timeseries_page_header_t kept;
+    assert(esp_partition_read(db->partition, rewriter.base_offset, &kept, sizeof(kept)) != ESP_OK ||
+           (kept.field_data_level == level && kept.sequence_num == tsdb_page_number(&hdr)));
+#endif
   }
 
   // 7) Mark the OLD page as obsolete.
@@ -691,6 +751,7 @@ static bool tsdb_rewrite_page_without_deleted(timeseries_db_t* db, uint32_t old_
   // A nonempty L0 rewrite replaces one page with one page.
   if (level == 0 && total_records == 0)
     atomic_fetch_sub(&db->l0_page_count, 1);
+  if (level == 0) tsdb_forget_l0_usage(db, old_page_ofs);
 
   ESP_LOGI(TAG, "Page @0x%08X compacted into new page", (unsigned int)old_page_ofs);
   return true;

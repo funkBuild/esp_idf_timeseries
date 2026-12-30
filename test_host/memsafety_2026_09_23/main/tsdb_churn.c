@@ -538,9 +538,10 @@ static int det_phase(unsigned inserts) {
   return bad;
 }
 
-/* Deterministic PROTO-TS-1b phase, part 1: the background compaction publishes
- * its private page-cache batch (cloned from the live cache when the batch
- * began) with tsdb_pagecache_commit_batch(). A page that an insert removed
+/* Deterministic PROTO-TS-1b phase, part 1: a compaction collects its changes
+ * in a private page-cache batch and replays them onto the live cache at the end
+ * (here with tsdb_pagecache_commit_batch(); R25 has a real compaction, which
+ * does so in finish_compaction_batch()). A page that an insert removed
  * from the live cache while the batch was open (a metadata page retired by a
  * metadata compaction) must stay removed: if the commit brings it back, it is
  * listed ACTIVE again while its flash region is free for reuse. Uses a dummy

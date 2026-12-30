@@ -21,6 +21,7 @@ typedef struct {
   bool reserved;
   // Batch snapshot for compaction (when non-NULL, cache ops go through batch)
   tsdb_page_cache_snapshot_t *batch_snapshot;
+  tsdb_page_place_t place;  // of the new page, set before the start
   // Optional borrowed scratch. The caller must exclude other users for the
   // duration of each write; this buffer is never freed by the rewriter.
   uint8_t *copy_buffer;

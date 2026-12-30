@@ -13,14 +13,19 @@ extern "C" {
 #include "timeseries_id_list.h"
 #include "timeseries_metadata.h"
 
+/* A stored record that may hold points of the query, or a span of one whose
+ * points are not in time order. */
 typedef struct {
   uint64_t revision; // cached scalar revision, or legacy page/offset order
+  uint64_t start_time, end_time;  // the points to read from it
   uint32_t record_offset;  // absolute offset for this record
-  uint32_t page_seq;
+  uint32_t order;          // position in the page scan; decides ties
+  uint16_t points;         // most points in [start_time, end_time]
   uint16_t record_count;
   uint16_t record_length;
   uint8_t data_flags;  // raw fd_hdr.flags byte
   bool cached_revision;
+  bool reliable;           // the times are right (tsdb_record_times_reliable)
 } field_record_info_t;
 
 typedef struct series_record_list_t {
@@ -52,6 +57,9 @@ typedef struct {
   // New fields to store an actual record-list pointer for each series:
   series_record_list_t* series_lists;  // parallel to series_ids
   size_t num_series;                   // same as series_ids.count
+
+  timeseries_field_type_e type;        // of every series of the field
+  bool readable;                       // false: no type, or series of different types
 } field_info_t;
 
 /**

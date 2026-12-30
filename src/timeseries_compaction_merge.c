@@ -1,9 +1,11 @@
+#include "timeseries_epoch.h"
 #include "timeseries_compaction_merge.h"
 #include "timeseries_data.h"
 #include "timeseries_iterator.h"
 #include "timeseries_metadata.h"
 #include "timeseries_page_stream_writer.h"
 #include "timeseries_points_iterator.h"
+#include "timeseries_record_order.h"
 #include "alp/alp_encoder.h"
 #include "alp/alp_int_codec.h"
 #include "esp_log.h"
@@ -21,21 +23,31 @@ static const char* TAG = "TimeseriesCompactionMerge";
 #define OUTPUT_CHUNK_POINTS 1024
 #define STRING_CHUNK_BYTES 8192
 
+/* A record, or a span of one whose points are not in time order. */
 typedef struct {
   uint8_t series[16];
-  uint64_t first, last;
+  uint64_t first, last;  // the points to take from it
   uint32_t offset, sequence;
   uint16_t count, length;
   uint8_t flags;
+  bool sort;  // read through the points iterator, which restores the order
   timeseries_field_type_e type;
 } merge_record_t;
+
+typedef struct {
+  merge_record_t* items;
+  size_t used, capacity;
+  uint32_t bytes;  // of the source records
+} merge_list_t;
 
 typedef struct {
   const merge_record_t* record;
   timeseries_points_iterator_t* decoded;
   uint8_t* raw;
   uint32_t ts_offset, val_offset, val_end;
-  size_t read, cached, index, width, window_points;
+  size_t read, total, cached, index, width, window_points;
+  size_t first_revision;  // of the first point read, in the record's revisions
+  bool started;           // timestamp is set
   uint64_t timestamp;
   tsdb_revision_t revisions;
   uint64_t revision;
@@ -59,85 +71,105 @@ static void cursor_free(merge_cursor_t* c) {
   free(c);
 }
 
-/* Called exactly record_count times. A decode failure is an error, never EOF. */
-static bool cursor_read(timeseries_db_t* db, merge_cursor_t* c) {
-  uint64_t ts;
-  timeseries_field_value_t v = {.type = c->record->type};
+typedef enum { CURSOR_POINT, CURSOR_END, CURSOR_FAILED } cursor_result_t;
+
+/* Reads the next stored point. A decode failure is an error, never the end. */
+static bool cursor_decode(timeseries_db_t* db, merge_cursor_t* c, uint64_t* ts, timeseries_field_value_t* v) {
+  v->type = c->record->type;
   if (c->decoded) {
-    if (!timeseries_points_iterator_next_timestamp(c->decoded, &ts) ||
-        !timeseries_points_iterator_next_value(c->decoded, &v))
+    return timeseries_points_iterator_next_timestamp(c->decoded, ts) &&
+           timeseries_points_iterator_next_value(c->decoded, v);
+  }
+  if (c->index == c->cached) {
+    c->cached = c->total - c->read;
+    if (c->cached > c->window_points) c->cached = c->window_points;
+    c->index = 0;
+    if (esp_partition_read(db->partition, c->ts_offset + c->read * 8, c->raw, c->cached * 8) != ESP_OK) return false;
+    if (c->width && esp_partition_read(db->partition, c->val_offset + c->read * c->width,
+                                       c->raw + c->window_points * 8, c->cached * c->width) != ESP_OK)
       return false;
-  } else {
-    if (c->index == c->cached) {
-      c->cached = c->record->count - c->read;
-      if (c->cached > c->window_points) c->cached = c->window_points;
-      c->index = 0;
-      if (esp_partition_read(db->partition, c->ts_offset + c->read * 8, c->raw, c->cached * 8) != ESP_OK) return false;
-      if (c->width && esp_partition_read(db->partition, c->val_offset + c->read * c->width,
-                                         c->raw + c->window_points * 8, c->cached * c->width) != ESP_OK)
+  }
+  memcpy(ts, c->raw + c->index * 8, 8);
+  const uint8_t* p = c->raw + c->window_points * 8 + c->index * c->width;
+  switch (v->type) {
+    case TIMESERIES_FIELD_TYPE_INT:
+      memcpy(&v->data.int_val, p, 8);
+      break;
+    case TIMESERIES_FIELD_TYPE_FLOAT:
+      memcpy(&v->data.float_val, p, 8);
+      break;
+    case TIMESERIES_FIELD_TYPE_BOOL:
+      v->data.bool_val = *p != 0;
+      break;
+    case TIMESERIES_FIELD_TYPE_STRING: {
+      uint32_t len;
+      if (c->val_offset > c->val_end || c->val_end - c->val_offset < 4 ||
+          esp_partition_read(db->partition, c->val_offset, &len, 4) != ESP_OK)
         return false;
-    }
-    memcpy(&ts, c->raw + c->index * 8, 8);
-    const uint8_t* p = c->raw + c->window_points * 8 + c->index * c->width;
-    switch (v.type) {
-      case TIMESERIES_FIELD_TYPE_INT:
-        memcpy(&v.data.int_val, p, 8);
-        break;
-      case TIMESERIES_FIELD_TYPE_FLOAT:
-        memcpy(&v.data.float_val, p, 8);
-        break;
-      case TIMESERIES_FIELD_TYPE_BOOL:
-        v.data.bool_val = *p != 0;
-        break;
-      case TIMESERIES_FIELD_TYPE_STRING: {
-        uint32_t len;
-        if (c->val_offset > c->val_end || c->val_end - c->val_offset < 4 ||
-            esp_partition_read(db->partition, c->val_offset, &len, 4) != ESP_OK)
-          return false;
-        c->val_offset += 4;
-        if (len > c->val_end - c->val_offset) return false;
-        char* str = malloc((size_t)len + 1);
-        if (!str) return false;
-        if (len && esp_partition_read(db->partition, c->val_offset, str, len) != ESP_OK) {
-          free(str);
-          return false;
-        }
-        str[len] = 0;
-        v.data.string_val.str = str;
-        v.data.string_val.length = len;
-        c->val_offset += len;
-        break;
+      c->val_offset += 4;
+      if (len > c->val_end - c->val_offset) return false;
+      char* str = malloc((size_t)len + 1);
+      if (!str) return false;
+      if (len && esp_partition_read(db->partition, c->val_offset, str, len) != ESP_OK) {
+        free(str);
+        return false;
       }
-      default:
-        return false;
+      str[len] = 0;
+      v->data.string_val.str = str;
+      v->data.string_val.length = len;
+      c->val_offset += len;
+      break;
     }
-    c->index++;
+    default:
+      return false;
   }
-  if (ts < c->record->first || ts > c->record->last || (c->read && ts < c->timestamp)) {
-    value_free(&v);
-    return false;
-  }
-  const tsdb_revision_t *revision = c->decoded ? &c->decoded->revisions : &c->revisions;
-  bool has_revision = c->decoded ? c->decoded->has_revision : !(c->record->flags & TSDB_FIELDDATA_FLAG_REVISION);
-  c->revision = has_revision ? tsdb_revision_at(revision, c->read)
-      : tsdb_legacy_revision(c->record->sequence, c->record->offset);
-  c->timestamp = ts;
-  c->value = v;
-  c->read++;
+  c->index++;
   return true;
 }
 
-static merge_cursor_t* cursor_open(timeseries_db_t* db, const merge_record_t* r, bool isolated) {
+/* Moves to the next point. A point outside the record's times, or behind the
+ * one before it, can only come from a damaged record (records known to be out
+ * of order are read sorted): it is left out, as in queries. Failing instead
+ * would keep the whole level from being compacted for good. */
+static cursor_result_t cursor_read(timeseries_db_t* db, merge_cursor_t* c) {
+  while (c->read < c->total) {
+    uint64_t ts;
+    timeseries_field_value_t v;
+    if (!cursor_decode(db, c, &ts, &v)) return CURSOR_FAILED;
+    const size_t index = c->read++;
+    if (ts < c->record->first || ts > c->record->last || (c->started && ts < c->timestamp)) {
+      ESP_LOGW(TAG, "Leaving out a point with an impossible time (record @0x%08" PRIx32 ")", c->record->offset);
+      value_free(&v);
+      continue;
+    }
+    const tsdb_revision_t* revision = c->decoded ? &c->decoded->revisions : &c->revisions;
+    bool has_revision = c->decoded ? c->decoded->has_revision : !(c->record->flags & TSDB_FIELDDATA_FLAG_REVISION);
+    c->revision = has_revision ? tsdb_revision_at(revision, c->first_revision + index)
+                               : tsdb_legacy_revision(c->record->sequence, c->record->offset);
+    c->timestamp = ts;
+    c->value = v;
+    c->started = true;
+    return CURSOR_POINT;
+  }
+  return CURSOR_END;
+}
+
+/* Opens the record and reads its first point. *out is NULL if it has none. */
+static bool cursor_open(timeseries_db_t* db, const merge_record_t* r, bool isolated, merge_cursor_t** out) {
+  *out = NULL;
   merge_cursor_t* c = calloc(1, sizeof(*c));
-  if (!c) return NULL;
+  if (!c) return false;
   c->record = r;
+  c->total = r->count;
   c->window_points = isolated ? ISOLATED_WINDOW_POINTS : RAW_WINDOW_POINTS;
   if (c->window_points > r->count) c->window_points = r->count;
-  if ((r->flags & TSDB_FIELDDATA_FLAG_COMPRESSED) == 0) {
+  if (r->sort || (r->flags & TSDB_FIELDDATA_FLAG_COMPRESSED) == 0) {
     c->decoded = calloc(1, sizeof(*c->decoded));
-    if (!c->decoded ||
-        !timeseries_points_iterator_init(db, r->offset, r->length, r->count, r->type, r->flags, c->decoded))
+    if (!c->decoded || !timeseries_points_iterator_init_range(db, r->offset, r->length, r->count, r->type, r->flags,
+                                                              c->decoded, r->first, r->last))
       goto fail;
+    c->first_revision = c->decoded->revision_first + c->decoded->current_idx;
+    c->total = c->decoded->ts_count - c->decoded->current_idx;
   } else {
     timeseries_col_data_header_t h;
     if (r->length < sizeof(h) || r->offset > db->partition->size || r->length > db->partition->size - r->offset ||
@@ -156,11 +188,18 @@ static merge_cursor_t* cursor_open(timeseries_db_t* db, const merge_record_t* r,
     c->raw = malloc(c->window_points * (8 + c->width));
     if (!c->raw) goto fail;
   }
-  if (!cursor_read(db, c)) goto fail;
-  return c;
+  switch (cursor_read(db, c)) {
+    case CURSOR_POINT:
+      *out = c;
+      return true;
+    case CURSOR_END:
+      cursor_free(c);
+      return true;
+    default: break;
+  }
 fail:
   cursor_free(c);
-  return NULL;
+  return false;
 }
 
 static bool record_less(const merge_record_t* a, const merge_record_t* b) {
@@ -319,6 +358,13 @@ static bool chunk_put(timeseries_page_stream_writer_t* writer, const uint8_t* se
   return true;
 }
 
+// Whether a compaction breaks off, because an insert needs a page it reads.
+static bool gives_way(timeseries_db_t* db) {
+  if (!atomic_load(&db->space_waiters)) return false;
+  db->gave_way = true;
+  return true;
+}
+
 // Points before min_ts are left out of the output (expiration trims records
 // that straddle its horizon); compaction passes 0.
 static bool merge_series(timeseries_db_t* db, timeseries_page_stream_writer_t* writer, merge_record_t* records,
@@ -339,6 +385,7 @@ static bool merge_series(timeseries_db_t* db, timeseries_page_stream_writer_t* w
   timeseries_field_value_t value = {0};
   if (!out.timestamps || !out.values || !heap) goto done;
   while (next < n || heap_count) {
+    if (gives_way(db)) goto done;
     // Equal starts may be consumed immediately: the pending output point
     // resolves ties, avoiding one live cursor per one-point duplicate record.
     while (next < n && (!heap_count || records[next].first < heap[0]->timestamp)) {
@@ -346,15 +393,15 @@ static bool merge_series(timeseries_db_t* db, timeseries_page_stream_writer_t* w
       // A disjoint record is the only live cursor. Use larger reads there
       // without multiplying that buffer by the overlapping-record count.
       bool isolated = heap_count == 0 && (next + 1 == n || records[next + 1].first > records[next].last);
-      merge_cursor_t* c = cursor_open(db, &records[next++], isolated);
-      if (!c) goto done;
-      heap_push(heap, &heap_count, c);
+      merge_cursor_t* c;
+      if (!cursor_open(db, &records[next++], isolated, &c)) goto done;
+      if (c) heap_push(heap, &heap_count, c);
     }
+    if (!heap_count) break;  // the last records had no points
     merge_cursor_t* c = heap[0];
     uint64_t ts = c->timestamp;
     timeseries_field_value_t v = c->value;
     memset(&c->value, 0, sizeof(c->value));
-    const merge_record_t* r = c->record;
     if (ts < min_ts) {
       value_free(&v);  // before the expiration horizon: not kept
     } else {
@@ -375,11 +422,14 @@ static bool merge_series(timeseries_db_t* db, timeseries_page_stream_writer_t* w
         value_free(&v);
       }
     }
-    if (c->read == r->count) {
-      cursor_free(c);
-      heap[0] = heap[--heap_count];
-    } else if (!cursor_read(db, c))
-      goto done;
+    switch (cursor_read(db, c)) {
+      case CURSOR_POINT: break;
+      case CURSOR_END:
+        cursor_free(c);
+        heap[0] = heap[--heap_count];
+        break;
+      default: goto done;
+    }
     heap_fix(heap, heap_count);
   }
   if (pending && !chunk_put(writer, records[0].series, &out, timestamp, &value, revision)) goto done;
@@ -395,45 +445,92 @@ done:
   return ok;
 }
 
+/* Adds a record of a series of known type to the list: as it is if its header
+ * can be relied on, else by the spans its timestamps show. False on an
+ * allocation failure, or if the record cannot be read. */
+static bool merge_list_add(timeseries_db_t* db, merge_list_t* list, const timeseries_field_data_header_t* h,
+                           uint32_t offset, uint32_t sequence, timeseries_field_type_e type) {
+  if (!h->record_count) return true;
+  tsdb_record_span_t header_span = {h->start_time, h->end_time, h->record_count}, *spans = &header_span;
+  size_t count = 1;
+  bool sort = false;
+  if (!tsdb_record_times_reliable(db, h)) {
+    tsdb_record_order_t order = tsdb_record_spans(db, offset, h, &spans, &count);
+    if (order != TSDB_RECORD_ORDERED && order != TSDB_RECORD_UNORDERED) return false;
+    sort = order == TSDB_RECORD_UNORDERED;
+  }
+  bool ok = h->record_length <= UINT32_MAX - list->bytes;
+  if (ok && count > list->capacity - list->used) {
+    size_t cap = list->capacity ? list->capacity * 2 : 16;
+    while (cap < list->used + count) cap *= 2;
+    merge_record_t* grown = cap <= SIZE_MAX / sizeof(*grown) ? realloc(list->items, cap * sizeof(*grown)) : NULL;
+    if (grown) {
+      list->items = grown;
+      list->capacity = cap;
+    }
+    ok = grown != NULL;
+  }
+  for (size_t i = 0; ok && i < count; i++) {
+    merge_record_t* r = &list->items[list->used++];
+    *r = (merge_record_t){.first = spans[i].first, .last = spans[i].last, .offset = offset, .sequence = sequence,
+                          .count = h->record_count, .length = h->record_length, .flags = h->flags, .sort = sort,
+                          .type = type};
+    memcpy(r->series, h->series_id, sizeof(r->series));
+  }
+  if (ok) list->bytes += h->record_length;
+  if (spans != &header_span) free(spans);
+  return ok;
+}
+
+/* Merges the records of the list, series by series, into pages of to_level. */
+static bool merge_list_write(timeseries_db_t* db, merge_list_t* list, uint8_t to_level, tsdb_page_place_t place,
+                             uint64_t min_ts, tsdb_page_cache_snapshot_t* batch) {
+  if (!list->used) return true;
+  merge_record_t* records = list->items;
+  records_sort(records, list->used);
+  timeseries_page_stream_writer_t writer = {.batch_snapshot = batch, .place = place};
+  if (!timeseries_page_stream_writer_init(db, &writer, to_level, list->bytes)) return false;
+  bool ok = true;
+  for (size_t first = 0; first < list->used && ok;) {
+    size_t end = first + 1;
+    while (end < list->used && memcmp(records[first].series, records[end].series, 16) == 0) end++;
+    ok = merge_series(db, &writer, records + first, end - first, min_ts);
+    first = end;
+  }
+  if (ok) ok = timeseries_page_stream_writer_finalize(&writer);
+  if (!ok) timeseries_page_stream_writer_abort(&writer);
+  return ok;
+}
+
 bool tsdb_compact_stream_records(timeseries_db_t* db, const tsdb_level_page_t* pages, size_t page_count,
-                                 uint8_t to_level, tsdb_page_cache_snapshot_t* batch) {
-  merge_record_t* records = NULL;
+                                 uint8_t to_level, uint64_t min_ts, tsdb_page_cache_snapshot_t* batch) {
+  merge_list_t list = {0};
   uint8_t* scan_buffer = malloc(4096);
   if (!scan_buffer) return false;
-  size_t used = 0, capacity = 0;
-  uint32_t source_bytes = 0;
-  bool ok = false;
-  for (size_t p = 0; p < page_count; p++) {
+  bool ok = true;
+  // A page rewritten within its level keeps its place there (timeseries_clearing.c).
+  tsdb_page_place_t place = {.sequence = 0, .in_order = true};
+  db->gave_way = false;
+  for (size_t p = 0; p < page_count && ok; p++) {
+    if (gives_way(db)) {
+      ok = false;
+      break;
+    }
     timeseries_page_header_t header;
-    if (esp_partition_read(db->partition, pages[p].offset, &header, sizeof(header)) != ESP_OK) goto done;
     timeseries_fielddata_iterator_t it;
-    if (!timeseries_fielddata_iterator_init_window(db, pages[p].offset, pages[p].size, scan_buffer, 4096, &it))
-      goto done;
+    if (esp_partition_read(db->partition, pages[p].offset, &header, sizeof(header)) != ESP_OK ||
+        !timeseries_fielddata_iterator_init_window(db, pages[p].offset, pages[p].size, scan_buffer, 4096, &it)) {
+      ok = false;
+      break;
+    }
+    header.sequence_num = tsdb_page_number(&header);
+    if (header.field_data_level == to_level) place.sequence = header.sequence_num;
+    if (header.order_mark != TSDB_PAGE_IN_ORDER) place.in_order = false;
     timeseries_field_data_header_t h;
-    bool read_ok = true;
-    while (timeseries_fielddata_iterator_next(&it, &h)) {
+    while (ok && timeseries_fielddata_iterator_next(&it, &h)) {
       if (!(h.flags & TSDB_FIELDDATA_FLAG_DELETED)) continue;
-      if (!h.record_count || h.start_time > h.end_time) {
-        read_ok = false;
-        break;
-      }
-      if (used == capacity) {
-        size_t cap = capacity ? capacity * 2 : 16;
-        if (cap < capacity || cap > SIZE_MAX / sizeof(*records)) {
-          read_ok = false;
-          break;
-        }
-        merge_record_t* grow = realloc(records, cap * sizeof(*records));
-        if (!grow) {
-          read_ok = false;
-          break;
-        }
-        records = grow;
-        capacity = cap;
-      }
-      merge_record_t* r = &records[used];
-      memcpy(r->series, h.series_id, 16);
-      tsdb_series_type_status_t type_status = tsdb_lookup_series_type_status(db, r->series, &r->type);
+      timeseries_field_type_e type;
+      tsdb_series_type_status_t type_status = tsdb_lookup_series_type_status(db, h.series_id, &type);
       if (type_status == TSDB_SERIES_TYPE_ABSENT) {
         // No metadata describes this series any more (it was deleted while a
         // record of it was in flight, before deletes were ordered against
@@ -442,101 +539,19 @@ bool tsdb_compact_stream_records(timeseries_db_t* db, const tsdb_level_page_t* p
         ESP_LOGW(TAG, "Dropping a record of a series with no metadata from page @0x%08" PRIx32, pages[p].offset);
         continue;
       }
-      if (type_status != TSDB_SERIES_TYPE_FOUND) {
-        read_ok = false;
-        break;
-      }
-      r->first = h.start_time;
-      r->last = h.end_time;
-      r->offset = pages[p].offset + it.current_record_offset + sizeof(h);
-      r->sequence = header.sequence_num;
-      r->count = h.record_count;
-      r->length = h.record_length;
-      r->flags = h.flags;
-      if (h.record_length > UINT32_MAX - source_bytes) {
-        read_ok = false;
-        break;
-      }
-      source_bytes += h.record_length;
-      used++;
+      ok = type_status == TSDB_SERIES_TYPE_FOUND &&
+           merge_list_add(db, &list, &h, pages[p].offset + it.current_record_offset + sizeof(h), header.sequence_num,
+                          type);
     }
-    read_ok = read_ok && !it.read_error;
+    ok = ok && !it.read_error;
     timeseries_fielddata_iterator_deinit(&it);
-    if (!read_ok) goto done;
   }
   free(scan_buffer);
-  scan_buffer = NULL;
-  if (!used) {
-    ok = true;
-    goto done;
-  }
-  records_sort(records, used);
-  timeseries_page_stream_writer_t writer = {.batch_snapshot = batch};
-  if (!timeseries_page_stream_writer_init(db, &writer, to_level, source_bytes)) goto done;
-  ok = true;
-  for (size_t first = 0; first < used;) {
-    size_t end = first + 1;
-    while (end < used && memcmp(records[first].series, records[end].series, 16) == 0) end++;
-    if (!merge_series(db, &writer, records + first, end - first, 0)) {
-      ok = false;
-      break;
-    }
-    first = end;
-  }
-  if (ok) ok = timeseries_page_stream_writer_finalize(&writer);
-  if (!ok) timeseries_page_stream_writer_abort(&writer);
-done:
-  free(scan_buffer);
-  free(records);
-  return ok;
-}
-
-bool tsdb_trim_stream_records(timeseries_db_t* db, const tsdb_record_ref_t* refs, size_t n, uint64_t horizon,
-                              uint8_t to_level, tsdb_page_cache_snapshot_t* batch) {
-  if (!db || (!refs && n) || !batch) return false;
-  if (!n) return true;
-  merge_record_t* records = calloc(n, sizeof(*records));
-  if (!records) return false;
-  size_t used = 0;
-  uint32_t source_bytes = 0;
-  bool ok = false;
-  for (size_t i = 0; i < n; i++) {
-    const timeseries_field_data_header_t* h = &refs[i].header;
-    merge_record_t* r = &records[used];
-    memcpy(r->series, h->series_id, 16);
-    tsdb_series_type_status_t type_status = tsdb_lookup_series_type_status(db, r->series, &r->type);
-    // A series with no metadata cannot be decoded or queried; its records are
-    // dropped whole by the caller.
-    if (type_status == TSDB_SERIES_TYPE_ABSENT) continue;
-    if (type_status != TSDB_SERIES_TYPE_FOUND || !h->record_count || h->start_time > h->end_time) goto done;
-    r->first = h->start_time;
-    r->last = h->end_time;
-    r->offset = refs[i].page_offset + refs[i].record_offset + sizeof(*h);
-    r->sequence = refs[i].page_sequence;
-    r->count = h->record_count;
-    r->length = h->record_length;
-    r->flags = h->flags;
-    if (h->record_length > UINT32_MAX - source_bytes) goto done;
-    source_bytes += h->record_length;
-    used++;
-  }
-  if (!used) {
-    ok = true;
-    goto done;
-  }
-  records_sort(records, used);
-  timeseries_page_stream_writer_t writer = {.batch_snapshot = batch};
-  if (!timeseries_page_stream_writer_init(db, &writer, to_level, source_bytes)) goto done;
-  ok = true;
-  for (size_t first = 0; first < used && ok;) {
-    size_t end = first + 1;
-    while (end < used && memcmp(records[first].series, records[end].series, 16) == 0) end++;
-    ok = merge_series(db, &writer, records + first, end - first, horizon);
-    first = end;
-  }
-  if (ok) ok = timeseries_page_stream_writer_finalize(&writer);
-  if (!ok) timeseries_page_stream_writer_abort(&writer);
-done:
-  free(records);
+  // From here on it reads only the pages it has claimed. Others that are dropped
+  // meanwhile can be used again at once.
+  tsdb_epoch_idle(db, true);
+  if (ok) ok = merge_list_write(db, &list, to_level, place, min_ts, batch);
+  tsdb_epoch_idle(db, false);
+  free(list.items);
   return ok;
 }

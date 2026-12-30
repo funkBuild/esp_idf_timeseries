@@ -69,6 +69,8 @@ static bool multi_iter_advance_sub(timeseries_multi_points_iterator_t* multi, si
 
   if (!timeseries_points_iterator_next_value(sub->sub_iter, &val)) {
     sub->valid = false;
+    // Its remaining points are missing for a reason that may pass.
+    if (sub->sub_iter->out_of_memory) multi->failed = true;
     // Free any owned string before abandoning this sub-iterator
     if (sub->current_val.type == TIMESERIES_FIELD_TYPE_STRING) {
       free(sub->current_val.data.string_val.str);
@@ -91,6 +93,105 @@ static bool multi_iter_advance_sub(timeseries_multi_points_iterator_t* multi, si
     free(old.data.string_val.str); /* safe to free old string */
   }
 
+  return true;
+}
+
+/* The sub-iterator has no more points. One that this iterator opened is closed
+ * and its place in subs[] becomes free. */
+static void sub_finished(timeseries_multi_points_iterator_t* multi, size_t i) {
+  if (!multi->source.open) return;
+  multi_points_sub_iter_t* sub = &multi->subs[i];
+  if (sub->current_val.type == TIMESERIES_FIELD_TYPE_STRING) free(sub->current_val.data.string_val.str);
+  timeseries_points_iterator_deinit(sub->sub_iter);
+  free(sub->sub_iter);
+  memset(sub, 0, sizeof(*sub));
+  multi->free_subs[multi->free_count++] = i;
+}
+
+/* Make sure one more sub-iterator has a place. */
+static bool reserve_sub(timeseries_multi_points_iterator_t* multi) {
+  if (multi->free_count > 0 || multi->sub_count < multi->sub_cap) return true;
+  size_t cap = multi->sub_cap ? multi->sub_cap * 2 : 4;
+  if (cap > SIZE_MAX / sizeof(*multi->subs)) return false;
+  // An array that grew before another one failed to is only larger than needed.
+  multi_points_sub_iter_t* subs = realloc(multi->subs, cap * sizeof(*subs));
+  if (!subs) return false;
+  multi->subs = subs;
+  size_t** lists[] = {&multi->heap, &multi->dedup_buffer, &multi->free_subs};
+  for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+    size_t* grown = realloc(*lists[i], cap * sizeof(*grown));
+    if (!grown) return false;
+    *lists[i] = grown;
+  }
+  multi->sub_cap = multi->dedup_buffer_cap = cap;
+  return true;
+}
+
+/* An entry could not be opened. If there are new entries, everything that is
+ * open goes, also points read but not returned: they may have been replaced
+ * meanwhile. The merge goes on behind the last point returned. */
+static bool renew_entries(timeseries_multi_points_iterator_t* multi) {
+  size_t count = 0;
+  if (!multi->source.renew || !multi->source.renew(multi->source.ctx, multi->next_ts, &count)) return false;
+  while (multi->heap_size > 0) sub_finished(multi, multi->heap[--multi->heap_size]);
+  multi->source.count = count;
+  multi->next_entry = 0;
+  if (count > 0) multi->next_start = multi->source.start(multi->source.ctx, 0);
+  return true;
+}
+
+/* Whether an entry may hold a point at or before the earliest one known. Asked
+ * for every point. */
+static inline bool entries_due(const timeseries_multi_points_iterator_t* multi) {
+  return multi->next_entry < multi->source.count &&
+         (multi->heap_size == 0 || multi->next_start <= multi->subs[multi->heap[0]].current_ts);
+}
+
+/* Open every entry that is due. Afterwards all candidates for the next
+ * timestamp are in the heap, so the winner among equal timestamps is the same as with all entries open. */
+static bool open_due_entries(timeseries_multi_points_iterator_t* multi) {
+  while (entries_due(multi)) {
+    timeseries_points_iterator_t* iter = reserve_sub(multi) ? calloc(1, sizeof(*iter)) : NULL;
+    if (!iter || !multi->source.open(multi->source.ctx, multi->next_entry, iter)) {
+      free(iter);
+      if (iter && renew_entries(multi)) continue;
+      goto fail;
+    }
+    const uint64_t start = multi->next_start;
+    size_t i = multi->free_count > 0 ? multi->free_subs[--multi->free_count] : multi->sub_count++;
+    multi_points_sub_iter_t* sub = &multi->subs[i];
+    memset(sub, 0, sizeof(*sub));
+    sub->sub_iter = iter;
+    sub->rank = multi->source.rank(multi->source.ctx, multi->next_entry);
+    sub->valid = true;
+    if (++multi->next_entry < multi->source.count) {
+      multi->next_start = multi->source.start(multi->source.ctx, multi->next_entry);
+    }
+    if (!multi_iter_advance_sub(multi, i)) {
+      sub_finished(multi, i);
+      continue;
+    }
+    // Damaged record: later points may have been returned already.
+    if (sub->current_ts < start) goto fail;
+    multi->heap[multi->heap_size++] = i;
+    heap_sift_up(multi, multi->heap_size - 1);
+  }
+  return true;
+fail:
+  multi->failed = true;
+  multi->valid = false;
+  return false;
+}
+
+bool timeseries_multi_points_iterator_init_source(const timeseries_points_source_t* source,
+                                                  timeseries_multi_points_iterator_t* out_iter) {
+  if (!source || !source->start || !source->rank || !source->open || !out_iter) {
+    return false;
+  }
+  memset(out_iter, 0, sizeof(*out_iter));
+  out_iter->source = *source;
+  if (source->count > 0) out_iter->next_start = source->start(source->ctx, 0);
+  out_iter->valid = true;
   return true;
 }
 
@@ -136,6 +237,7 @@ bool timeseries_multi_points_iterator_init(timeseries_points_iterator_t** sub_it
     multi_points_sub_iter_t* sub = &out_iter->subs[i];
     sub->sub_iter = sub_iters[i];
     sub->page_seq = page_seqs ? page_seqs[i] : 0;
+    sub->rank = (uint32_t)i;
     sub->valid = true;
 
     // Attempt to read the first point
@@ -164,7 +266,7 @@ bool timeseries_multi_points_iterator_init(timeseries_points_iterator_t** sub_it
  */
 bool timeseries_multi_points_iterator_next(timeseries_multi_points_iterator_t* multi_iter, uint64_t* out_ts,
                                            timeseries_field_value_t* out_val) {
-  if (!multi_iter || !multi_iter->valid) {
+  if (!multi_iter || !multi_iter->valid || (entries_due(multi_iter) && !open_due_entries(multi_iter))) {
     return false;
   }
 
@@ -177,6 +279,7 @@ bool timeseries_multi_points_iterator_next(timeseries_multi_points_iterator_t* m
   // 1) Look at the top of the min-heap => smallest timestamp
   size_t top_index = multi_iter->heap[0];
   uint64_t smallest_ts = multi_iter->subs[top_index].current_ts;
+  multi_iter->next_ts = smallest_ts + 1;
 
   // If neither child ties the root, no descendant can tie it either.
   // Advance the unique winner in place: one sift instead of pop + push.
@@ -194,6 +297,7 @@ bool timeseries_multi_points_iterator_next(timeseries_multi_points_iterator_t* m
     }
     if (!multi_iter_advance_sub(multi_iter, top_index)) {
       multi_iter->heap[0] = multi_iter->heap[--multi_iter->heap_size];
+      sub_finished(multi_iter, top_index);
     }
     if (multi_iter->heap_size > 1) heap_sift_down(multi_iter, 0);
     return true;
@@ -235,7 +339,7 @@ bool timeseries_multi_points_iterator_next(timeseries_multi_points_iterator_t* m
   for (size_t i = 0; i < same_ts_pop_count; i++) {
     size_t idx = popped[i];
     uint64_t seq = multi_iter->subs[idx].current_revision;
-    if (seq >= best_seq && (seq > best_seq || idx > best_sub)) {
+    if (seq >= best_seq && (seq > best_seq || multi_iter->subs[idx].rank > multi_iter->subs[best_sub].rank)) {
       best_seq = seq;
       best_sub = idx;
     }
@@ -280,6 +384,7 @@ bool timeseries_multi_points_iterator_next(timeseries_multi_points_iterator_t* m
       // (even if it lost, it’s been “consumed” from the perspective of dedup).
       if (!multi_iter_advance_sub(multi_iter, sid)) {
         // sub-iterator is exhausted => no re-insertion into heap
+        sub_finished(multi_iter, sid);
         continue;
       }
       // If we successfully read the next point, push it back into heap
@@ -308,7 +413,12 @@ void timeseries_multi_points_iterator_deinit(timeseries_multi_points_iterator_t*
     if (multi_iter->subs[i].current_val.type == TIMESERIES_FIELD_TYPE_STRING) {
       free(multi_iter->subs[i].current_val.data.string_val.str);
     }
+    if (multi_iter->source.open && multi_iter->subs[i].sub_iter) {
+      timeseries_points_iterator_deinit(multi_iter->subs[i].sub_iter);
+      free(multi_iter->subs[i].sub_iter);
+    }
   }
+  free(multi_iter->free_subs);
 
   if (multi_iter->subs) {
     // We do NOT deinit sub->sub_iter here unless we own them
@@ -335,17 +445,18 @@ static size_t peek_winner(const timeseries_multi_points_iterator_t *multi,
   size_t index = multi->heap[pos];
   if (multi->subs[index].current_ts != timestamp) return best;
   if (multi->subs[index].current_revision > multi->subs[best].current_revision ||
-      (multi->subs[index].current_revision == multi->subs[best].current_revision && index > best)) best = index;
+      (multi->subs[index].current_revision == multi->subs[best].current_revision &&
+       multi->subs[index].rank > multi->subs[best].rank)) best = index;
   best = peek_winner(multi, 2 * pos + 1, timestamp, best);
   return peek_winner(multi, 2 * pos + 2, timestamp, best);
 }
 
 bool timeseries_multi_points_iterator_peek(timeseries_multi_points_iterator_t* multi_iter, uint64_t* out_ts,
                                            timeseries_field_value_t* out_val) {
-  if (!multi_iter || !multi_iter->valid || multi_iter->heap_size == 0) {
+  if (!multi_iter || !out_ts || !out_val) {
     return false;
   }
-  if (!out_ts || !out_val) {
+  if (!multi_iter->valid || (entries_due(multi_iter) && !open_due_entries(multi_iter)) || multi_iter->heap_size == 0) {
     return false;
   }
 

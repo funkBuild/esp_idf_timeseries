@@ -138,10 +138,12 @@ bool timeseries_page_stream_writer_init(timeseries_db_t* db, timeseries_page_str
   if (!db || !writer || !db->partition) {
     return false;
   }
-  // Preserve batch_snapshot that may have been set before init
+  // Preserve what may have been set before init
   tsdb_page_cache_snapshot_t *saved_batch = writer->batch_snapshot;
+  const tsdb_page_place_t place = writer->place;
   memset(writer, 0, sizeof(*writer));
   writer->batch_snapshot = saved_batch;
+  writer->place = place;
   writer->db = db;
   writer->level = to_level;
   writer->source_left = prev_data_size;
@@ -564,7 +566,8 @@ static bool publish_span(timeseries_page_stream_writer_t* writer, uint32_t from,
   hdr.page_type = TIMESERIES_PAGE_TYPE_FIELD_DATA;
   hdr.page_state = TIMESERIES_PAGE_STATE_FREE;
   // Reserve a unique physical page sequence across concurrent allocations.
-  hdr.sequence_num = atomic_fetch_add(&db->sequence_num, 1) + 1;
+  hdr.sequence_num = writer->place.sequence ? writer->place.sequence : atomic_fetch_add(&db->sequence_num, 1) + 1;
+  if (writer->place.in_order) hdr.order_mark = TSDB_PAGE_IN_ORDER;
   hdr.field_data_level = writer->level;
   hdr.page_size = size;
   if (esp_partition_write(db->partition, region_ofs, &hdr, sizeof(hdr)) != ESP_OK ||

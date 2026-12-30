@@ -40,6 +40,7 @@ int tsdb_epoch_enter(timeseries_db_t *db) {
       if (atomic_compare_exchange_strong(&db->epoch_slots[i].owner, &expected, me)) {
         // A reclaimer that looks at this slot before the stores below sees an
         // older epoch, which only delays reclamation.
+        db->epoch_slots[i].wait_until_us = 0;
         atomic_store(&db->epoch_slots[i].idle, false);
         atomic_store(&db->epoch_slots[i].epoch, atomic_load(&db->reclaim_epoch));
         return i;

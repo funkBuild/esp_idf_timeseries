@@ -12,11 +12,13 @@
  *
  * On the host build the same operations are also run under
  *   - every single allocation failure (1st, 2nd, ... until none is hit), and
- *   - a read failure injected at sub-offsets of every live page,
- * and the per-case outcome tokens are pinned by length + FNV-1a. Error
- * handling that changes what a caller sees under a fault changes the digest.
+ *   - a read failure injected at sub-offsets of every live page.
+ * In each case every operation must give the answer it gives without the fault,
+ * or report a failure. An answer that lacks something and claims success is an
+ * error, whatever the number of allocations or the order of the pages.
  */
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,8 @@ extern timeseries_db_t *timeseries_get_db_handle(void);
 #if CONFIG_IDF_TARGET_LINUX
 void tsdb_audit_allocation_probe(size_t, bool);
 bool tsdb_audit_allocation_hit(void);
+void tsdb_audit_fail_allocations_of(size_t size);
+size_t tsdb_audit_failed_allocations_of(void);
 void tsdb_test_arm_read_fault(size_t start, size_t end);
 void tsdb_test_disarm_read_fault(void);
 #endif
@@ -252,6 +256,7 @@ static void op_meta_walks(golden_sig_t *s, const char *m) {
   bool have = tsdb_find_measurement_id(db, m, &id);
   /* The numeric ID depends on what earlier tests created; only its presence is pinned. */
   sig_printf(s, "W %s id-ok=%d\n", m, have);
+  if (!have) return; /* the lookups below need it */
   timeseries_series_id_list_t l;
   tsdb_series_id_list_init(&l);
   sig_id_list(s, "Wtag-a", tsdb_find_series_ids_for_tag(db, id, "site", "a", &l), &l);
@@ -330,14 +335,51 @@ static void full_signature(golden_sig_t *s) {
   for (size_t i = 0; i < GOLDEN_OP_COUNT; i++) golden_ops[i](s);
 }
 
-static void expect_digest(const char *what, const golden_sig_t *s, const char *want) {
-  char got[64];
-  snprintf(got, sizeof(got), "#%zu:%016" PRIx64, s->len, fnv_bytes(FNV_INIT, s->buf, s->len));
-  if (strcmp(got, want) != 0) {
-    printf("golden %s digest %s (want %s)\n%s\n", what, got, want, s->buf ? s->buf : "");
-    TEST_FAIL_MESSAGE("golden digest differs");
+#if CONFIG_IDF_TARGET_LINUX
+/* What a reported failure looks like; of a query or a range nothing may be
+ * returned with it. */
+static bool is_failure(const char *line, size_t len) {
+  static const char *const id = "id-ok=0", *const query = ": ok=0 np=0 nc=0", *const range = " ok=0 0-0 n=0";
+  char text[512];
+  if (len >= sizeof(text)) return false;
+  memcpy(text, line, len);
+  text[len] = '\0';
+  switch (text[0]) {
+    case 'Q': return len > strlen(query) && strcmp(text + len - strlen(query), query) == 0;
+    case 'R': return len > strlen(range) && strcmp(text + len - strlen(range), range) == 0;
+    case 'W': return strstr(text, " ok=0 n=") != NULL || strstr(text, id) != NULL;
+    default: return strstr(text, " ok=0 n=0:") != NULL;
   }
 }
+
+/* Compares the answers under a fault with those without. Returns the number of
+ * reported failures, or -1 after printing the first answer that is neither. */
+static int failures_or_wrong(const golden_sig_t *want, const golden_sig_t *got, const char *fault) {
+  int failures = 0;
+  const char *w = want->buf, *g = got->buf;
+  while (*g) {
+    const size_t wl = strcspn(w, "\n"), gl = strcspn(g, "\n");
+    const bool same = wl == gl && memcmp(w, g, wl) == 0;
+    if (!same) {
+      if (!is_failure(g, gl)) {
+        printf("golden, %s: %.*s\n  without it: %.*s\n", fault, (int)gl, g, (int)wl, w);
+        return -1;
+      }
+      failures++;
+    }
+    w += wl + (w[wl] != '\0');
+    /* Without the ID there are no further lookups in that measurement. */
+    if (!same && g[0] == 'W' && g[1] == ' ')
+      while (w[0] == 'W' && w[1] != ' ') w += strcspn(w, "\n") + 1;
+    g += gl + (g[gl] != '\0');
+  }
+  if (*w) {
+    printf("golden, %s: answers are missing from: %s", fault, w);
+    return -1;
+  }
+  return failures;
+}
+#endif
 
 static const char GOLDEN_SIGNATURE[] =
     "M ok=1 n=4: g_float g_int g_bool g_str\n"
@@ -390,81 +432,105 @@ TEST_CASE("golden: read paths over a mixed database", "[golden_readpaths]") {
   build_golden_db();
   golden_sig_t s = {0};
   full_signature(&s);
-  if (strcmp(s.buf, GOLDEN_SIGNATURE) != 0) {
-    printf("golden signature:\n%s\n", s.buf);
-    TEST_FAIL_MESSAGE("read-path signature differs");
-  }
+  const bool same = strcmp(s.buf, GOLDEN_SIGNATURE) == 0;
+  if (!same) printf("golden signature:\n%s\n", s.buf);
   free(s.buf);
   timeseries_deinit();
+  TEST_ASSERT_TRUE_MESSAGE(same, "read-path signature differs");
 }
 
 #if CONFIG_IDF_TARGET_LINUX
 TEST_CASE("golden: read paths under every single allocation failure", "[golden_readpaths][golden_oom]") {
   build_golden_db();
-  golden_sig_t base = {0};
-  full_signature(&base);
-  golden_sig_t sweep = {0};
-  for (size_t op = 0; op < GOLDEN_OP_COUNT; op++) {
-    for (size_t nth = 1; nth < 100000; nth++) {
-      golden_sig_t one;
-      sig_reserve(&one, 64 * 1024);
+  golden_sig_t before = {0}, after = {0};
+  full_signature(&before);
+  bool ok = true;
+  int fewest = INT_MAX;
+  for (size_t op = 0; ok && op < GOLDEN_OP_COUNT; op++) {
+    golden_sig_t want = {0};
+    golden_ops[op](&want);
+    int failures = 0;
+    for (size_t nth = 1; ok && nth < 100000; nth++) {
+      golden_sig_t got;
+      sig_reserve(&got, 64 * 1024);
       tsdb_audit_allocation_probe(nth, false);
-      golden_ops[op](&one);
-      bool hit = tsdb_audit_allocation_hit();
+      golden_ops[op](&got);
+      const bool hit = tsdb_audit_allocation_hit();
       tsdb_audit_allocation_probe(0, false);
-      sig_printf(&sweep, "%zu/%zu %016" PRIx64 "\n", op, nth, fnv_bytes(FNV_INIT, one.buf, one.len));
-      free(one.buf);
+      char fault[48];
+      snprintf(fault, sizeof(fault), "operation %zu, allocation %zu", op, nth);
+      const int n = failures_or_wrong(&want, &got, fault);
+      free(got.buf);
+      ok = n >= 0;
+      failures += ok ? n : 0;
       if (!hit) break;
     }
+    free(want.buf);
+    if (failures < fewest) fewest = failures;
   }
-  /* The faults leave the database intact */
-  golden_sig_t after = {0};
   full_signature(&after);
-  TEST_ASSERT_EQUAL_STRING(base.buf, after.buf);
-  expect_digest("oom", &sweep, "#11471:ab15f895a91fcd01");
-  free(base.buf);
+  const bool intact = strcmp(before.buf, after.buf) == 0;
+  free(before.buf);
   free(after.buf);
-  free(sweep.buf);
   timeseries_deinit();
+  TEST_ASSERT_TRUE_MESSAGE(ok, "an incomplete answer was given as a complete one");
+  TEST_ASSERT_TRUE_MESSAGE(intact, "the faults changed the database");
+  TEST_ASSERT_GREATER_THAN_MESSAGE(0, fewest, "an operation was never seen to fail");
+}
+
+TEST_CASE("golden: read paths without the memory for a copy of a metadata page", "[golden_readpaths][golden_copy]") {
+  // A scan of the metadata reads a page as a whole if it can, and entry by entry
+  // if not. That may be slower but must not fail.
+  build_golden_db();
+  golden_sig_t got = {0};
+  tsdb_audit_fail_allocations_of(TIMESERIES_METADATA_PAGE_SIZE);
+  full_signature(&got);
+  const size_t refused = tsdb_audit_failed_allocations_of();
+  tsdb_audit_fail_allocations_of(0);
+  const bool same = strcmp(got.buf, GOLDEN_SIGNATURE) == 0;
+  if (!same) printf("golden signature:\n%s\n", got.buf);
+  free(got.buf);
+  timeseries_deinit();
+  TEST_ASSERT_GREATER_THAN(10, refused);
+  TEST_ASSERT_TRUE_MESSAGE(same, "an operation needs the copy");
 }
 
 TEST_CASE("golden: read paths with a read failure inside each live page", "[golden_readpaths][golden_readfault]") {
   build_golden_db();
   timeseries_db_t *db = timeseries_get_db_handle();
-  golden_sig_t base = {0};
-  full_signature(&base);
+  golden_sig_t before = {0}, after = {0};
+  full_signature(&before);
   tsdb_page_cache_snapshot_t *snap = tsdb_snapshot_acquire_current(db);
   TEST_ASSERT_NOT_NULL(snap);
-  size_t pages = snap->count;
-  uint32_t *offsets = calloc(pages, sizeof(*offsets));
-  uint32_t *sizes = calloc(pages, sizeof(*sizes));
-  for (size_t p = 0; p < pages; p++) {
-    offsets[p] = snap->entries[p].offset;
-    sizes[p] = snap->entries[p].header.page_size;
-  }
-  tsdb_snapshot_release(snap);
-  golden_sig_t sweep = {0};
   static const uint32_t subs[] = {0, 40, 64, 200, 1000, 2048, 4095, 4100, 8000};
-  for (size_t p = 0; p < pages; p++) {
-    for (size_t k = 0; k < sizeof(subs) / sizeof(subs[0]); k++) {
-      if (subs[k] >= sizes[p]) continue;
-      golden_sig_t one = {0};
-      tsdb_test_arm_read_fault(offsets[p] + subs[k], offsets[p] + subs[k] + 1);
-      full_signature(&one);
+  bool ok = true;
+  size_t metadata_faults = 0, data_faults = 0;
+  for (size_t p = 0; ok && p < snap->count; p++) {
+    const uint32_t offset = snap->entries[p].offset, size = snap->entries[p].header.page_size;
+    for (size_t k = 0; ok && k < sizeof(subs) / sizeof(subs[0]); k++) {
+      if (subs[k] >= size) continue;
+      golden_sig_t got = {0};
+      tsdb_test_arm_read_fault(offset + subs[k], offset + subs[k] + 1);
+      full_signature(&got);
       tsdb_test_disarm_read_fault();
-      sig_printf(&sweep, "page%zu+%" PRIu32 " %016" PRIx64 "\n", p, subs[k], fnv_bytes(FNV_INIT, one.buf, one.len));
-      free(one.buf);
+      char fault[48];
+      snprintf(fault, sizeof(fault), "page %zu, read at +%" PRIu32, p, subs[k]);
+      const int n = failures_or_wrong(&before, &got, fault);
+      free(got.buf);
+      ok = n >= 0;
+      if (n > 0 && snap->entries[p].header.page_type == TIMESERIES_PAGE_TYPE_METADATA) metadata_faults++;
+      if (n > 0 && snap->entries[p].header.page_type == TIMESERIES_PAGE_TYPE_FIELD_DATA) data_faults++;
     }
   }
-  free(offsets);
-  free(sizes);
-  golden_sig_t after = {0};
+  tsdb_snapshot_release(snap);
   full_signature(&after);
-  TEST_ASSERT_EQUAL_STRING(base.buf, after.buf);
-  expect_digest("read-fault", &sweep, "#920:55ce9d644f4c6944");
-  free(base.buf);
+  const bool intact = strcmp(before.buf, after.buf) == 0;
+  free(before.buf);
   free(after.buf);
-  free(sweep.buf);
   timeseries_deinit();
+  TEST_ASSERT_TRUE_MESSAGE(ok, "an incomplete answer was given as a complete one");
+  TEST_ASSERT_TRUE_MESSAGE(intact, "the faults changed the database");
+  TEST_ASSERT_GREATER_THAN_MESSAGE(0, metadata_faults, "no fault in the metadata was noticed");
+  TEST_ASSERT_GREATER_THAN_MESSAGE(0, data_faults, "no fault in the data was noticed");
 }
 #endif

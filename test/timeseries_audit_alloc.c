@@ -16,6 +16,8 @@ static _Thread_local bool sixth_hit, sixth_measure;
 static _Thread_local size_t sixth_read_offset;
 static _Thread_local bool sixth_read_armed;
 static _Thread_local bool sixth_read_persistent;
+static _Thread_local bool sixth_read_hit;
+static _Thread_local size_t sixth_read_skip;
 static _Thread_local void (*allocation_callback)(void);
 void tsdb_audit_on_allocation(void (*callback)(void)) { allocation_callback = callback; }
 void tsdb_audit_allocation_probe(size_t fail_nth, bool measure) {
@@ -27,7 +29,45 @@ size_t tsdb_audit_largest_allocation(void) { return sixth_largest; }
 size_t tsdb_audit_allocation_count(void) { return sixth_alloc_index; }
 /* Sum of requested sizes, including failed requests; not live or peak heap. */
 size_t tsdb_audit_allocation_bytes(void) { return sixth_bytes; }
+/* Live heap of the calling task since the watch began, its highest value, and
+ * a limit above which its allocations fail (0: none). Blocks allocated before
+ * the watch and freed during it do not count below zero. */
+#include <malloc.h>
+static _Thread_local bool heap_watched;
+static _Thread_local size_t heap_live, heap_peak, heap_limit, heap_refused;
+void tsdb_audit_heap_watch(bool on, size_t limit) {
+    heap_watched = on;
+    heap_limit = limit;
+    if (on) heap_live = heap_peak = heap_refused = 0;
+}
+size_t tsdb_audit_heap_peak(void) { return heap_peak; }
+size_t tsdb_audit_heap_refused(void) { return heap_refused; }
+static void *heap_added(void *p) {
+    if (heap_watched && p) {
+        heap_live += malloc_usable_size(p);
+        if (heap_live > heap_peak) heap_peak = heap_live;
+    }
+    return p;
+}
+void tsdb_audit_heap_freed(void *p) {  // also called by the free wrap (timeseries_host_sim_guards.c)
+    if (!heap_watched || !p) return;
+    size_t size = malloc_usable_size(p);
+    heap_live = heap_live > size ? heap_live - size : 0;
+}
+/* Every allocation of exactly this size fails (0: none). */
+static _Thread_local size_t failing_size;
+static _Thread_local size_t failing_size_hits;
+void tsdb_audit_fail_allocations_of(size_t size) { failing_size = size; failing_size_hits = 0; }
+size_t tsdb_audit_failed_allocations_of(void) { return failing_size_hits; }
 static bool allocation_probe(size_t size) {
+    if (failing_size && size == failing_size) {
+        failing_size_hits++;
+        return true;
+    }
+    if (heap_watched && heap_limit && heap_live + size > heap_limit) {
+        heap_refused++;
+        return true;
+    }
     if (allocation_callback) {
         void (*callback)(void) = allocation_callback;
         allocation_callback = NULL;
@@ -43,7 +83,13 @@ static bool allocation_probe(size_t size) {
 }
 void tsdb_audit_fail_read_at(size_t offset, bool armed) {
     sixth_read_offset = offset; sixth_read_armed = armed; sixth_read_persistent = false;
+    sixth_read_hit = false; sixth_read_skip = 0;
 }
+/* The read at the offset after `skip` others there. */
+void tsdb_audit_fail_later_read_at(size_t offset, size_t skip) {
+    tsdb_audit_fail_read_at(offset, true); sixth_read_skip = skip;
+}
+bool tsdb_audit_read_failed(void) { return sixth_read_hit; }
 void tsdb_audit_fail_reads_at(size_t offset) {
     sixth_read_offset = offset; sixth_read_armed = sixth_read_persistent = true;
 }
@@ -84,7 +130,7 @@ void *__wrap_calloc(size_t count, size_t size) {
     }
     sigset_t old;
     tsdb_host_sim_block_signals(&old);
-    void *p = __real_calloc(count, size);
+    void *p = heap_added(__real_calloc(count, size));
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     return p;
 }
@@ -101,7 +147,7 @@ void *__wrap_malloc(size_t size) {
     if (size && size == fail_malloc_always_size) return NULL;
     sigset_t old;
     tsdb_host_sim_block_signals(&old);
-    void *p = __real_malloc(size);
+    void *p = heap_added(__real_malloc(size));
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     return p;
 }
@@ -111,7 +157,9 @@ void *__wrap_realloc(void *ptr, size_t size) {
     if (size && size == fail_realloc_size) { fail_realloc_size = 0; return NULL; }
     sigset_t old;
     tsdb_host_sim_block_signals(&old);
+    tsdb_audit_heap_freed(ptr);
     void *p = __real_realloc(ptr, size);
+    heap_added(p ? p : ptr);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
     return p;
 }
@@ -180,12 +228,31 @@ void tsdb_audit_recycle_on_read(TaskHandle_t task, size_t offset) {
     recycle_task = task;
     recycle_offset = offset;
 }
+// The nth read from now on fails, and after it the next one of four bytes: that of
+// tsdb_flash_write_byte(). Returns how many failed since the last call.
+static _Thread_local size_t two_reads_nth, two_reads_failed;
+size_t tsdb_audit_fail_two_reads(size_t nth) {
+    const size_t failed = two_reads_failed;
+    two_reads_nth = nth;
+    two_reads_failed = 0;
+    return failed;
+}
 esp_err_t __real_esp_partition_read(const esp_partition_t *, size_t, void *, size_t);
 bool tsdb_test_read_fault(size_t offset, size_t size);  // timeseries_recovery_test.c
 esp_err_t __wrap_esp_partition_read(const esp_partition_t *part, size_t offset,
                                   void *buffer, size_t size) {
-    if (sixth_read_armed && offset == sixth_read_offset) {
-        sixth_read_armed = sixth_read_persistent; return ESP_FAIL;
+    if (two_reads_nth && --two_reads_nth == 0) {
+        two_reads_failed = 1;
+        return ESP_FAIL;
+    }
+    if (two_reads_failed == 1 && size == 4) {
+        two_reads_failed = 2;
+        return ESP_FAIL;
+    }
+    if (sixth_read_armed && offset == sixth_read_offset && sixth_read_skip) {
+        sixth_read_skip--;
+    } else if (sixth_read_armed && offset == sixth_read_offset) {
+        sixth_read_armed = sixth_read_persistent; sixth_read_hit = true; return ESP_FAIL;
     }
     if (tsdb_test_read_fault(offset, size)) return ESP_FAIL;
     read_bytes += size;

@@ -27,6 +27,10 @@ typedef struct {
   void *decoder_impl;
 } gorilla_decoder_stream_t;
 
+/** Whether a string could not be returned for lack of memory (and not because
+ * the stream is damaged or at its end). */
+bool gorilla_decoder_out_of_memory(const gorilla_decoder_stream_t *decoder);
+
 /**
  * @brief Initialize the Gorilla decoder stream.
  *

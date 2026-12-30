@@ -102,12 +102,14 @@ TEST_CASE("eighth: append to an older page wins after a cold reopen", "[eighth][
   uint64_t *ts = malloc(500*sizeof(*ts));
   timeseries_field_value_t *v = calloc(500, sizeof(*v));
   TEST_ASSERT_NOT_NULL(ts); TEST_ASSERT_NOT_NULL(v);
-  uint32_t older = 0;
+  uint32_t older = 0, older_used = 0, older_size = 0;
   for (int page = 0; page < 2; page++) {
     for (size_t i = 0; i < 500; i++) { ts[i] = i+1; v[i].type = TIMESERIES_FIELD_TYPE_INT; v[i].data.int_val = page+1; }
     TEST_ASSERT_TRUE(insert(ts, v, 500));
     if (!page) {
       older = db->last_l0_page_offset;
+      older_used = db->last_l0_used_offset;
+      older_size = db->last_l0_page_size;
       // Model a compactor claiming the older page while the newer page is
       // inserted, then aborting and leaving the old free space reusable.
       db->compaction_claimed_pages[0] = older;
@@ -119,6 +121,12 @@ TEST_CASE("eighth: append to an older page wins after a cold reopen", "[eighth][
   free(ts); free(v);
   atomic_store(&db->compaction_in_progress, false); timeseries_deinit();
   TEST_ASSERT_TRUE(timeseries_init()); atomic_store(&db->compaction_in_progress, true);
+  // Earlier firmware took any page with space for the next records. Now it is
+  // the page created last (timeseries_clearing.c), so the shortcut names it here.
+  db->last_l0_cache_valid = true;
+  db->last_l0_page_offset = older;
+  db->last_l0_used_offset = older_used;
+  db->last_l0_page_size = older_size;
   uint64_t timestamp = 1;
   timeseries_field_value_t value = {.type = TIMESERIES_FIELD_TYPE_INT, .data.int_val = 99};
   bool inserted = insert(&timestamp, &value, 1);

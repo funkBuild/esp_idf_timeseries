@@ -54,7 +54,7 @@ typedef struct {
   uint32_t offset;
   uint32_t current_entry_offset;
   bool valid;
-  bool read_error;         /* iteration stopped on a flash read error */
+  bool read_error;         /* a header or an entry could not be read from flash */
   const uint8_t* page_ptr; /* in-RAM view of the page, NULL = read flash per entry */
   esp_partition_mmap_handle_t mmap_hdl;
   bool owns_page_buf;      /* page_ptr is a heap buffer from _buffer(), freed by deinit */

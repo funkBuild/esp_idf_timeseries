@@ -286,6 +286,7 @@ bool timeseries_entity_iterator_read_data(timeseries_entity_iterator_t* ent_iter
 
   if (ent_iter->page_ptr != NULL) {
     if (!entity_buf_ensure(ent_iter, value_offset_rel + header->value_len)) {
+      ent_iter->read_error = true;
       return false;
     }
     if (key_buf && header->key_len > 0) {
@@ -304,6 +305,7 @@ bool timeseries_entity_iterator_read_data(timeseries_entity_iterator_t* ent_iter
       esp_err_t err = esp_partition_read(ent_iter->db->partition, key_offset, key_buf, header->key_len);
       if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to read entry key (err=0x%x)", err);
+        ent_iter->read_error = true;
         return false;
       }
     }
@@ -312,6 +314,7 @@ bool timeseries_entity_iterator_read_data(timeseries_entity_iterator_t* ent_iter
       esp_err_t err = esp_partition_read(ent_iter->db->partition, value_offset, value_buf, header->value_len);
       if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to read entry value (err=0x%x)", err);
+        ent_iter->read_error = true;
         return false;
       }
     }

@@ -6,11 +6,13 @@
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "mbedtls/md.h"
+#include "esp_timer.h"
 #include "timeseries_compaction.h" // for timeseries_compact_level0_pages()
 #include "timeseries_internal.h"
 #include "timeseries_iterator.h"
 #include "timeseries_page_cache.h"
 #include "timeseries_page_cache_snapshot.h"
+#include "timeseries_record_order.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -25,13 +27,27 @@ static const char *TAG = "TimeseriesData";
 // ---------------------------------------------------------------------------
 // Centralized blank-region allocation (serialized by region_alloc_mutex)
 // ---------------------------------------------------------------------------
-// Longest wait for retired space still read by another operation.
+// Longest wait of one allocation for retired space still read by another
+// operation.
 #define TSDB_RETIRED_WAIT_MS 5000
-// Longest wait for a running compaction or expiration before an insert
-// without space gives up on it.
-#define TSDB_MAINTENANCE_WAIT_MS 10000
-// Most pages one insert drops to make room (db->space.drop_oldest).
-#define TSDB_EMERGENCY_MAX_DROPS 64
+// Longest time one insert waits for space, for all of its fields together. Its
+// task may have a motor to stop, and the task watchdog is not fed meanwhile.
+#define TSDB_INSERT_WAIT_MS 5000
+// If a compaction reads the page that has to go, it breaks off after this time.
+#define TSDB_COMPACTION_GIVES_WAY_MS 1000
+
+void tsdb_insert_begin(timeseries_db_t *db, int slot) {
+    if (slot >= 0) db->epoch_slots[slot].wait_until_us = esp_timer_get_time() + TSDB_INSERT_WAIT_MS * 1000LL;
+}
+
+// Until when the insert that this task is in may wait; 0 if it is in none.
+static int64_t insert_wait_until(timeseries_db_t *db) {
+    TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    for (int i = 0; i < TSDB_EPOCH_SLOTS; i++)
+        if (atomic_load(&db->epoch_slots[i].owner) == me && db->epoch_slots[i].wait_until_us)
+            return db->epoch_slots[i].wait_until_us;
+    return 0;
+}
 
 // Wear leveling (TSDB_WEAR_ROTATE_PAGES, timeseries_data.h).
 static uint32_t wear_origin(const timeseries_db_t *db) {
@@ -56,6 +72,10 @@ void tsdb_space_config_default(timeseries_db_t *db) {
     uint32_t size = db->partition ? db->partition->size : 0;
     if (db->space.insert_reserve > size / 8) db->space.insert_reserve = size / 8;
     if (db->space.maintenance_reserve > size / 16) db->space.maintenance_reserve = size / 16;
+    // With less, the higher levels merge few pages at a time: their records stay
+    // short, and headers take the space of data.
+    const uint32_t least = size / 16 < 256 * 1024u ? size / 16 : 256 * 1024u;
+    if (db->space.clear_free && db->space.clear_free < least) db->space.clear_free = least;
     if (db->space.clear_free > size / 4) db->space.clear_free = size / 4;
 }
 
@@ -112,10 +132,19 @@ uint32_t tsdb_usable_free(timeseries_db_t *db) {
     return usable;
 }
 
+uint32_t tsdb_usable_free_after_readers(timeseries_db_t *db) {
+    if (!db || !db->partition || !db->snapshot_mutex) return 0;
+    tsdb_page_cache_snapshot_t *live = tsdb_snapshot_acquire_current(db);
+    uint32_t usable = usable_free_in(db, live);
+    tsdb_snapshot_release(live);
+    return usable;
+}
+
 // The usable free space an allocation must leave: a task that frees space
 // (expiration) may use all of it.
 static uint32_t reserve_for(timeseries_db_t *db, bool l0) {
-    if (atomic_load(&db->reserve_exempt_task) == xTaskGetCurrentTaskHandle()) return 0;
+    const TaskHandle_t me = xTaskGetCurrentTaskHandle();
+    if (atomic_load(&db->maintenance_exempt) == me || atomic_load(&db->clearing_exempt) == me) return 0;
     return l0 ? db->space.insert_reserve : db->space.maintenance_reserve;
 }
 
@@ -209,10 +238,42 @@ static bool unshadow_region(timeseries_db_t *db, uint32_t run_start, uint32_t st
     return true;
 }
 
+// Flash that cannot be erased would be chosen for the next page again and again,
+// and count as free. Its sectors are reserved until the next start instead, up to
+// a limit: if more fail, it is not the sectors. Returns whether another region is
+// worth a try. Caller holds region_alloc_mutex.
+#define TSDB_MAX_WORN_SECTORS 8
+static bool set_worn_sectors_aside(timeseries_db_t *db, uint32_t offset, uint32_t size) {
+    for (uint32_t at = offset, aside_size; at < offset + size; at += aside_size) {
+        aside_size = 4096;
+        if (esp_partition_erase_range(db->partition, at, 4096) == ESP_OK) continue;
+        if (db->worn_sectors >= TSDB_MAX_WORN_SECTORS) return false;
+        // It may keep the header of a larger old page: the next start would skip
+        // what is written behind the sector. If the header cannot be cleared
+        // either, nothing is written there.
+        if (!unshadow_region(db, at, at + 4096)) {
+            uint32_t next = 0;
+            if (tsdb_page_scan_step(db->partition, at, NULL, &next) != TSDB_PAGE_SCAN_PAGE) return false;
+            aside_size = next - at;
+        }
+        timeseries_page_header_t aside;
+        memset(&aside, 0xFF, sizeof(aside));
+        aside.magic_number = TIMESERIES_MAGIC_NUM;
+        aside.page_state = TIMESERIES_PAGE_STATE_ACTIVE;
+        aside.page_size = aside_size;
+        aside.sequence_num = 0;  // as any reservation: no page
+        if (!tsdb_pagecache_add_entry(db, at, &aside)) return false;
+        db->worn_sectors++;
+        ESP_LOGE(TAG, "Sector @0x%08" PRIx32 " cannot be erased; not used until the next start", at);
+    }
+    return true;
+}
+
 // `cursor` non-NULL: search from *cursor (next-fit) instead of the rotating
 // origin, and advance it past the region.
-static bool reserve_region(timeseries_db_t *db, uint32_t min_size, tsdb_page_cache_snapshot_t *batch_snapshot,
-                           uint32_t *cursor, uint32_t *out_offset, uint32_t *out_size) {
+static bool reserve_region_try(timeseries_db_t *db, uint32_t min_size, tsdb_page_cache_snapshot_t *batch_snapshot,
+                               uint32_t *cursor, uint32_t *out_offset, uint32_t *out_size, bool *again) {
+    *again = false;
     if (!db || !db->partition || !db->region_alloc_mutex || !db->snapshot_mutex || !out_offset || !out_size ||
         !min_size || min_size > UINT32_MAX - 4095) return false;
     uint32_t reserve_size = ((min_size + 4095) / 4096) * 4096;
@@ -235,6 +296,7 @@ static bool reserve_region(timeseries_db_t *db, uint32_t min_size, tsdb_page_cac
     uint32_t region_ofs = 0, run_start = 0, usable = 0;
     uint32_t origin = !cursor ? wear_origin(db) : *cursor < db->partition->size ? *cursor & ~0xFFFu : 0;
     uint32_t keep = reserve_for(db, cursor != NULL);
+    const bool insert = insert_wait_until(db) != 0;
     TickType_t wait_start = xTaskGetTickCount();
     for (;;) {
         tsdb_page_cache_snapshot_t *occupied = tsdb_occupied_snapshot(db);
@@ -243,13 +305,15 @@ static bool reserve_region(timeseries_db_t *db, uint32_t min_size, tsdb_page_cac
         tsdb_snapshot_release(occupied);
         if (occupied) atomic_store(&db->usable_free, usable);
         if (found) break;
-        if (!occupied || !tsdb_retired_pinned_by_others(db) ||
-            (TickType_t)(xTaskGetTickCount() - wait_start) > pdMS_TO_TICKS(TSDB_RETIRED_WAIT_MS)) {
+        // An insert does not wait here: it holds flash_write_mutex, and pages
+        // that a compaction may be waiting for. It waits in tsdb_make_room().
+        bool wait = occupied && !insert && tsdb_retired_pinned_by_others(db) &&
+                    (TickType_t)(xTaskGetTickCount() - wait_start) <= pdMS_TO_TICKS(TSDB_RETIRED_WAIT_MS);
+        xSemaphoreGive(db->region_alloc_mutex);
+        if (!wait) {
             if (occupied) atomic_fetch_add(&db->no_room_count, 1);
-            xSemaphoreGive(db->region_alloc_mutex);
             return false;
         }
-        xSemaphoreGive(db->region_alloc_mutex);
         vTaskDelay(1);
         xSemaphoreTake(db->region_alloc_mutex, portMAX_DELAY);
     }
@@ -262,8 +326,11 @@ static bool reserve_region(timeseries_db_t *db, uint32_t min_size, tsdb_page_cac
         region_ofs = run_start;
     }
 
-    // Erase only the reserved portion
+    // Erase only the reserved portion. Sectors that cannot be erased are set
+    // aside, and another region takes their place.
     if (esp_partition_erase_range(db->partition, region_ofs, reserve_size) != ESP_OK) {
+        *again = set_worn_sectors_aside(db, region_ofs, reserve_size);
+        if (cursor) *cursor = region_ofs + reserve_size;  // whatever the reason, the next try goes elsewhere
         xSemaphoreGive(db->region_alloc_mutex);
         return false;
     }
@@ -299,33 +366,32 @@ static bool reserve_region(timeseries_db_t *db, uint32_t min_size, tsdb_page_cac
     return true;
 }
 
+static bool reserve_region(timeseries_db_t *db, uint32_t min_size, tsdb_page_cache_snapshot_t *batch_snapshot,
+                           uint32_t *cursor, uint32_t *out_offset, uint32_t *out_size) {
+    bool again = true;
+    for (int attempt = 0; again && attempt <= TSDB_MAX_WORN_SECTORS; attempt++)
+        if (reserve_region_try(db, min_size, batch_snapshot, cursor, out_offset, out_size, &again)) return true;
+    return false;
+}
+
 bool tsdb_reserve_blank_region(timeseries_db_t *db, uint32_t min_size,
                                 tsdb_page_cache_snapshot_t *batch_snapshot,
                                 uint32_t *out_offset, uint32_t *out_size) {
     return reserve_region(db, min_size, batch_snapshot, NULL, out_offset, out_size);
 }
 
-bool tsdb_l0_page_fits(timeseries_db_t *db) {
+bool tsdb_insert_page_fits(timeseries_db_t *db, bool l0, bool after_readers) {
     if (!db || !db->partition || !db->region_alloc_mutex || !db->snapshot_mutex) return false;
-    uint32_t keep = reserve_for(db, true), ofs = 0, run = 0, usable = 0;
-    TickType_t wait_start = xTaskGetTickCount();
+    uint32_t keep = reserve_for(db, l0), ofs = 0, run = 0, usable = 0;
     xSemaphoreTake(db->region_alloc_mutex, portMAX_DELAY);
-    for (;;) {
-        tsdb_page_cache_snapshot_t *occupied = tsdb_occupied_snapshot(db);
-        bool found = occupied && find_free_region(db, occupied, TIMESERIES_FIELD_DATA_PAGE_SIZE, 0, keep, &ofs,
-                                                  &run, &usable);
-        tsdb_snapshot_release(occupied);
-        // As reserve_region: space another operation may still read is about
-        // to be free, so wait for it rather than report no room.
-        if (found || !occupied || !tsdb_retired_pinned_by_others(db) ||
-            (TickType_t)(xTaskGetTickCount() - wait_start) > pdMS_TO_TICKS(TSDB_RETIRED_WAIT_MS)) {
-            xSemaphoreGive(db->region_alloc_mutex);
-            return found;
-        }
-        xSemaphoreGive(db->region_alloc_mutex);
-        vTaskDelay(1);
-        xSemaphoreTake(db->region_alloc_mutex, portMAX_DELAY);
-    }
+    tsdb_page_cache_snapshot_t *occupied =
+        after_readers ? tsdb_snapshot_acquire_current(db) : tsdb_occupied_snapshot(db);
+    bool found = occupied && find_free_region(db, occupied,
+                                              l0 ? TIMESERIES_FIELD_DATA_PAGE_SIZE : TIMESERIES_METADATA_PAGE_SIZE, 0,
+                                              keep, &ofs, &run, &usable);
+    tsdb_snapshot_release(occupied);
+    xSemaphoreGive(db->region_alloc_mutex);
+    return found;
 }
 
 bool tsdb_finalize_reserved_region(timeseries_db_t *db, uint32_t offset,
@@ -354,8 +420,20 @@ void tsdb_release_reserved_region(timeseries_db_t *db, uint32_t offset,
     xSemaphoreGive(db->region_alloc_mutex);
 }
 
-// Forward declarations
-static bool find_level0_page_with_space(timeseries_db_t *db,
+void tsdb_region_not_writable(timeseries_db_t *db, uint32_t offset, uint32_t size) {
+    if (!db) return;
+    xSemaphoreTake(db->region_alloc_mutex, portMAX_DELAY);
+    const uint32_t sectors = size / 4096;
+    const bool aside = db->worn_sectors + sectors <= TSDB_MAX_WORN_SECTORS;
+    if (aside) db->worn_sectors += sectors;  // the reservation stays
+    xSemaphoreGive(db->region_alloc_mutex);
+    if (aside) ESP_LOGE(TAG, "Region @0x%08" PRIx32 " cannot be written; not used until the next start", offset);
+    else tsdb_release_reserved_region(db, offset, NULL);
+}
+
+// Forward declarations. Not inline: what these need of the stack is not needed
+// while an insert makes room, which goes deep.
+static __attribute__((noinline)) bool find_level0_page_with_space(timeseries_db_t *db,
                                         size_t bytes_needed,
                                         bool *out_any_l0_exists,
                                         uint32_t *out_page_offset,
@@ -363,7 +441,7 @@ static bool find_level0_page_with_space(timeseries_db_t *db,
 static bool create_level0_field_page(timeseries_db_t *db, uint32_t *out_offset);
 
 // Writes a multi-point record: [field_data_header_t + data].
-static bool write_points_to_page(timeseries_db_t *db, uint32_t page_offset,
+static __attribute__((noinline)) bool write_points_to_page(timeseries_db_t *db, uint32_t page_offset,
                                  uint32_t used_offset,
                                  const unsigned char series_id[16],
                                  const uint64_t *timestamps,
@@ -528,58 +606,68 @@ static bool schema_changed(timeseries_db_t *db, const uint32_t *schema_gen, bool
   return true;
 }
 
-// Wait (bounded) while compaction or expiration holds the maintenance slot.
-static void wait_for_maintenance(timeseries_db_t *db) {
-  for (int wait = TSDB_MAINTENANCE_WAIT_MS; atomic_load(&db->compaction_in_progress) && wait > 0; wait -= 10)
-    vTaskDelay(pdMS_TO_TICKS(10));
-}
-
-// Called holding no page offsets and no locks, when no L0 page could be
-// created. A compaction frees space without losing data, so one runs first
-// (it also clears the oldest data when free space is low, timeseries.c).
-// With db->space.drop_oldest the oldest pages are then dropped until an L0
-// page fits: that allocates nothing, so it works however fragmented free
-// space is.
-static void make_room_for_l0(timeseries_db_t *db) {
-  tsdb_epoch_idle(db, true);  // waits holding no page offsets
-  tsdb_launch_compaction(db);
-  wait_for_maintenance(db);
-  tsdb_epoch_idle(db, false);
-  for (int drops = 0; db->space.drop_oldest && drops < TSDB_EMERGENCY_MAX_DROPS && !tsdb_l0_page_fits(db);
-       drops++) {
-    bool expected = false, dropped = false;
-    tsdb_epoch_idle(db, true);
-    for (int wait = TSDB_MAINTENANCE_WAIT_MS;
-         !atomic_compare_exchange_strong(&db->compaction_in_progress, &expected, true); wait -= 10) {
-      expected = false;
-      if (wait <= 0) {
-        tsdb_epoch_idle(db, false);
-        return;
+static bool make_room_until(timeseries_db_t *db, bool l0, int64_t until, int64_t gives_way_at, bool *asked) {
+  const uint32_t size = db->partition->size, step = size / 16 < 64 * 1024 ? size / 16 : 64 * 1024;
+  bool compacted = false;
+  while (!tsdb_insert_page_fits(db, l0, false)) {
+    if (!tsdb_insert_page_fits(db, l0, true)) {
+      if (db->space.drop_oldest) {
+        bool in_use = false;
+        if (tsdb_drop_oldest(db, tsdb_usable_free_after_readers(db) + step, SIZE_MAX, NULL, &in_use)) continue;
+        // Nothing is left to drop, or the flash fails.
+        if (!in_use && !tsdb_insert_page_fits(db, l0, true)) return false;
+        if (in_use && !*asked && esp_timer_get_time() >= gives_way_at) {
+          atomic_fetch_add(&db->space_waiters, 1);
+          *asked = true;
+        }
+      } else if (!atomic_load(&db->compaction_in_progress)) {
+        if (compacted || !tsdb_launch_compaction(db)) return false;
+        compacted = true;
       }
-      vTaskDelay(pdMS_TO_TICKS(10));
     }
+    if (esp_timer_get_time() >= until) return false;
+    tsdb_epoch_idle(db, true);
+    vTaskDelay(pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1);
     tsdb_epoch_idle(db, false);
-    bool ok = tsdb_drop_oldest_page_held(db, &dropped);
-    atomic_store(&db->compaction_in_progress, false);
-    // The dropped pages are retired; this insert reads none of them again.
-    tsdb_epoch_quiesce(db);
-    if (!ok || !dropped) break;
   }
+  return true;
 }
 
-// Creates a new L0 page, making room first if there is none. Called holding
-// flash_write_mutex; on failure it has been released.
-static bool create_l0_page_making_room(timeseries_db_t *db, const uint32_t *schema_gen, bool *stale,
-                                       uint32_t *out_offset) {
-  if (create_level0_field_page(db, out_offset)) return true;
-  ESP_LOGW(TAG, "No space for a new L0 page; making room");
-  if (db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
-  make_room_for_l0(db);
-  if (db->flash_write_mutex) tsdb_write_lock(db);
-  if (schema_changed(db, schema_gen, stale)) return false;
-  if (create_level0_field_page(db, out_offset)) return true;
-  ESP_LOGE(TAG, "No space for a new L0 page: the partition is full");
-  if (db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
+// An insert that finds no space drops the pages written first itself, a few at a
+// time, whatever the background task is doing. It only has to wait if that is
+// not possible at once: a compaction is reading the page whose turn it is, or
+// another operation still reads what was dropped. Neither queries nor
+// compactions do that for long. While waiting it holds nothing back. Without
+// clearing old data only a compaction can make room. Returns whether the page
+// fits.
+bool tsdb_make_room(timeseries_db_t *db, bool l0) {
+  const int64_t gives_way_at = esp_timer_get_time() + TSDB_COMPACTION_GIVES_WAY_MS * 1000LL;
+  int64_t until = insert_wait_until(db);
+  if (!until) until = esp_timer_get_time() + TSDB_INSERT_WAIT_MS * 1000LL;
+  bool asked = false;
+  const bool fits = make_room_until(db, l0, until, gives_way_at, &asked);
+  if (asked) atomic_fetch_sub(&db->space_waiters, 1);
+  return fits;
+}
+
+// Creates a new L0 page, or makes room for one: then there may be a page with
+// space already, that of the last points stored again. So look again. Called
+// holding flash_write_mutex; on failure it has been released.
+static bool create_l0_page_or_make_room(timeseries_db_t *db, const uint32_t *schema_gen, bool *stale) {
+  for (int attempt = 0; attempt < 3; attempt++) {
+    const uint32_t no_room = atomic_load(&db->no_room_count);
+    uint32_t offset;
+    if (create_level0_field_page(db, &offset)) return true;
+    const bool full = atomic_load(&db->no_room_count) != no_room;
+    if (db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
+    if (full && !tsdb_make_room(db, true)) break;
+    if (!full && attempt == 2) break;
+    if (db->flash_write_mutex) tsdb_write_lock(db);
+    if (schema_changed(db, schema_gen, stale)) return false;
+    if (full) return true;
+    // The header could not be written. Another place may do.
+  }
+  ESP_LOGE(TAG, "No space for a new L0 page");
   return false;
 }
 
@@ -656,8 +744,7 @@ bool tsdb_append_ordered_points_checked(timeseries_db_t *db, const unsigned char
         if (!any_l0_exists) {
           // no L0 pages => create one
           ESP_LOGV(TAG, "No existing L0 pages => creating one...");
-          uint32_t new_page_offset = 0;
-          if (!create_l0_page_making_room(db, schema_gen, stale, &new_page_offset)) return false;
+          if (!create_l0_page_or_make_room(db, schema_gen, stale)) return false;
           // now try again
           continue;
         } else {
@@ -666,9 +753,7 @@ bool tsdb_append_ordered_points_checked(timeseries_db_t *db, const unsigned char
             // can't store even 1 => create new L0 page without compaction
             ESP_LOGV(TAG, "All L0 pages full => creating new L0 page (progress: %zu/%zu points)",
                      count - remaining, count);
-            uint32_t new_page_offset = 0;
-            if (!create_l0_page_making_room(db, schema_gen, stale, &new_page_offset)) return false;
-            ESP_LOGV(TAG, "Created new L0 page @0x%08" PRIX32, new_page_offset);
+            if (!create_l0_page_or_make_room(db, schema_gen, stale)) return false;
             continue;
           } else {
             // reduce npoints_possible
@@ -699,6 +784,12 @@ bool tsdb_append_ordered_points_checked(timeseries_db_t *db, const unsigned char
 
 static size_t l0_usage_slot(uint32_t offset) {
   return (offset / TIMESERIES_FIELD_DATA_PAGE_SIZE) % TSDB_L0_USAGE_CACHE_SIZE;
+}
+
+void tsdb_forget_l0_usage(timeseries_db_t *db, uint32_t offset) {
+  const size_t slot = l0_usage_slot(offset);
+  if (db->l0_usage_cache && db->l0_usage_cache[slot].offset == offset)
+    memset(&db->l0_usage_cache[slot], 0, sizeof(db->l0_usage_cache[slot]));
 }
 
 static bool is_page_claimed_by_compaction(timeseries_db_t *db, uint32_t offset) {
@@ -783,6 +874,17 @@ static bool find_level0_page_with_space(timeseries_db_t *db,
   timeseries_page_header_t hdr;
   uint32_t page_offset = 0, page_size = 0;
 
+  // Only the page created last takes more records, however much space others
+  // have: so the pages are in the order in which their data was written, and an
+  // older value never outlives the one that replaced it (timeseries_clearing.c).
+  uint32_t newest = 0;
+  while (timeseries_page_cache_iterator_next(&page_iter, &hdr, &page_offset, &page_size))
+    if (hdr.page_type == TIMESERIES_PAGE_TYPE_FIELD_DATA && hdr.page_state == TIMESERIES_PAGE_STATE_ACTIVE &&
+        hdr.field_data_level == 0 && hdr.sequence_num > newest)
+      newest = hdr.sequence_num;
+  timeseries_page_cache_iterator_deinit(&page_iter);
+  if (!timeseries_page_cache_iterator_init(db, &page_iter)) return false;
+
   while (timeseries_page_cache_iterator_next(&page_iter, &hdr, &page_offset,
                                              &page_size)) {
     if (hdr.magic_number == TIMESERIES_MAGIC_NUM &&
@@ -797,7 +899,7 @@ static bool find_level0_page_with_space(timeseries_db_t *db,
       }
 
       // Skip the page we already know is full from the cache check
-      if (page_offset == skip_page) {
+      if (page_offset == skip_page || hdr.sequence_num != newest) {
         continue;
       }
 
@@ -832,6 +934,10 @@ static bool find_level0_page_with_space(timeseries_db_t *db,
           last_offset = f_iter.offset;
           if (f_hdr.start_time < min_time) min_time = f_hdr.start_time;
           if (f_hdr.end_time > max_time) max_time = f_hdr.end_time;
+          if (!tsdb_record_times_reliable(db, &f_hdr)) {  // the next query finds out
+            min_time = 0;
+            max_time = UINT64_MAX;
+          }
         }
         bool read_error = f_iter.read_error;
         timeseries_fielddata_iterator_deinit(&f_iter);
@@ -905,14 +1011,13 @@ static bool create_level0_field_page(timeseries_db_t *db,
   new_hdr.sequence_num = atomic_fetch_add(&db->sequence_num, 1) + 1;
   new_hdr.field_data_level = 0;
   new_hdr.page_size = l0_size;
+  new_hdr.order_mark = TSDB_PAGE_IN_ORDER;
 
   esp_err_t err = esp_partition_write(db->partition, blank_offset, &new_hdr,
                             sizeof(new_hdr));
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Failed to write L0 header (err=0x%x)", err);
-    // Give the reservation back (marks it OBSOLETE on flash, drops the
-    // placeholder), or the region stays unusable until restart.
-    tsdb_release_reserved_region(db, blank_offset, NULL);
+    tsdb_region_not_writable(db, blank_offset, blank_length);
     return false;
   }
 
@@ -985,9 +1090,12 @@ static void seal_failed_append(timeseries_db_t *db, uint32_t page_offset, uint32
 
   timeseries_field_data_header_t seal = *intended, now;
   seal.flags &= (uint8_t)~TSDB_FIELDDATA_FLAG_DELETED;
-  bool sealed = esp_partition_write(db->partition, addr, &seal, sizeof(seal)) == ESP_OK &&
-                esp_partition_read(db->partition, addr, &now, sizeof(now)) == ESP_OK &&
-                now.record_length == intended->record_length && !(now.flags & TSDB_FIELDDATA_FLAG_DELETED);
+  // Unsealed, it could be taken for the newest version of its points.
+  bool sealed = false;
+  for (int attempt = 0; !sealed && attempt < TSDB_WRITE_ATTEMPTS; attempt++)
+    sealed = esp_partition_write(db->partition, addr, &seal, sizeof(seal)) == ESP_OK &&
+             esp_partition_read(db->partition, addr, &now, sizeof(now)) == ESP_OK &&
+             now.record_length == intended->record_length && !(now.flags & TSDB_FIELDDATA_FLAG_DELETED);
   if (sealed) {
     ESP_LOGW(TAG, "Failed append @0x%08" PRIx32 " sealed as a deleted record (%zu bytes)", addr, total_write);
     set_l0_used(db, page_offset, used_offset + (uint32_t)total_write);
@@ -1122,4 +1230,18 @@ static bool write_points_to_page(timeseries_db_t *db, uint32_t page_offset,
            (page_offset + used_offset + sizeof(fhdr) + fhdr.record_length));
 
   return true;
+}
+
+bool tsdb_append_point_locked(timeseries_db_t *db, const unsigned char series_id[16], uint64_t timestamp,
+                              const timeseries_field_value_t *value) {
+  const size_t bytes = calc_bytes_needed_for_npoints_columnar(1, value, NULL);
+  // In a page there is, in a new one, or, as a page that could not be written takes
+  // no more records, in another new one.
+  for (int attempt = 0; attempt < 4; attempt++) {
+    bool any = false;
+    uint32_t page = 0, used = 0;
+    if (!find_level0_page_with_space(db, bytes, &any, &page, &used)) (void)create_level0_field_page(db, &page);
+    else if (write_points_to_page(db, page, used, series_id, &timestamp, value, 1, NULL, bytes)) return true;
+  }
+  return false;
 }

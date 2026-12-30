@@ -33,6 +33,9 @@ StringStreamDecoder *string_stream_decoder_create(FillCallback fill_cb,
  */
 void string_stream_decoder_destroy(StringStreamDecoder *decoder);
 
+/** Whether get_value() failed because a string could not be allocated. */
+bool string_stream_decoder_out_of_memory(const StringStreamDecoder *decoder);
+
 /**
  * @brief Read one string from the compressed stream.
  *

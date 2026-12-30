@@ -26,6 +26,11 @@ static inline bool tsdb_revision_plausible(const timeseries_db_t *db, uint64_t r
                                  TSDB_REVISION_SEQUENCE_MARGIN;
 }
 bool tsdb_revision_next_locked(timeseries_db_t *db, uint64_t *revision);
+/* A field-data iterator stopped with read_error at `record` (its offset in the
+ * page): at a malformed record, behind which no reader finds anything, or
+ * because the flash could not be read? */
+bool tsdb_stopped_at_malformed(timeseries_db_t *db, uint32_t page_offset, uint32_t page_size, uint32_t record);
+/* Also sets db->time_order_known if no record needs a closer look. */
 bool tsdb_revision_recover(timeseries_db_t *db);
 bool tsdb_revision_decode(uint8_t flags, const uint8_t *data, size_t length,
                            uint16_t count, tsdb_revision_t *revision);

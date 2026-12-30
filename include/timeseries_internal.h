@@ -78,7 +78,7 @@ typedef struct {
   uint32_t magic_number; // e.g. TIMESERIES_MAGIC_NUM = 0x54534442
   uint8_t page_type;     // METADATA, FIELD_DATA
   uint8_t page_state;    // FREE, ACTIVE, OBSOLETE
-  uint16_t reserved;     // alignment/future use
+  uint16_t order_mark;   // of field-data pages: TSDB_PAGE_IN_ORDER or 0xFFFF
   uint32_t sequence_num; // for compaction ordering
 
   // If page_type == TIMESERIES_PAGE_TYPE_FIELD_DATA,
@@ -94,6 +94,33 @@ typedef struct {
   uint8_t reserved2[3];
 
 } timeseries_page_header_t;
+
+/**
+ * The page and all pages it was merged from were written by firmware that keeps
+ * pages in the order in which their data was written (timeseries_clearing.c).
+ * Earlier firmware left 0xFFFF here and does not look at it.
+ */
+#define TSDB_PAGE_IN_ORDER 0x4F52
+
+/* How often it is tried to mark a page or a record as gone. */
+#define TSDB_WRITE_ATTEMPTS 3
+
+/**
+ * A page number read from the flash. No page has the number 0, and no flash lasts
+ * for a billion of them: such a number is damaged, and the page counts as the
+ * oldest. A high one taken as it is would soon be followed by 0, and all new pages
+ * would seem the oldest; one without a number would get a new one when rewritten.
+ */
+static inline uint32_t tsdb_page_number(const timeseries_page_header_t *header) {
+  const uint32_t number = header->sequence_num;
+  return !number || number > 1000000000u ? 1 : number;
+}
+
+// The place of a new field-data page in that order.
+typedef struct {
+  uint32_t sequence;  // its number; 0: the next one, behind all others
+  bool in_order;      // whether it gets the mark
+} tsdb_page_place_t;
 
 /**
  * @brief Header stored before each *metadata* entry (key-value style).
@@ -213,6 +240,7 @@ typedef struct {
 typedef struct {
   uint32_t offset;
   timeseries_page_header_t header;
+  uint32_t entered;  // tsdb_pagecache_clock() when this page came here
 } timeseries_cached_page_t;
 
 // Forward declaration of snapshot type
@@ -266,10 +294,22 @@ typedef struct {
   SemaphoreHandle_t compaction_done_sem;   // Signalled by compaction task before vTaskDelete
   _Atomic uint32_t compaction_generation;  // Incremented after each compaction run
   _Atomic uint32_t l0_page_count;          // Tracked atomically to avoid per-insert scan
+  // Every stored record has its points in time order and a header that says
+  // so. Records written now always do; false while some may be left from
+  // earlier firmware (timeseries_record_order.h).
+  _Atomic bool time_order_known;
+  _Atomic bool time_order_tried;           // a maintenance run looked, since opening
+  _Atomic uint8_t time_order_failures;     // of these runs; not counting want of room
+#define TSDB_TIME_ORDER_MAX_FAILURES 3
+  int64_t opened_at_us;                    // esp_timer time of a successful open
+// Inserts do not start such a run sooner after opening: a node that sleeps
+// between a few inserts would otherwise do it at every wake. Any other
+// maintenance does it first.
+#define TSDB_TIME_ORDER_DELAY_US (60 * 1000000LL)
 
-  // Bounded L0 occupancy/time-range cache, guarded by flash_write_mutex. Sequence numbers
-  // distinguish recycled offsets; collisions only cause another header scan.
-#define TSDB_L0_USAGE_CACHE_SIZE 64
+  // Bounded L0 occupancy/time-range cache, guarded by flash_write_mutex. An entry goes
+  // with its page (tsdb_forget_l0_usage()); collisions only cause another header scan.
+#define TSDB_L0_USAGE_CACHE_SIZE 256
   struct {
     uint32_t offset, sequence, used;
     uint64_t min_time, max_time;
@@ -307,13 +347,14 @@ typedef struct {
   _Atomic uint32_t schema_gen;
 
   // Epoch-based reclamation of flash regions (timeseries_epoch.h). Slots are
-  // internal DRAM (16 x 12 bytes); the retired-region table is PSRAM.
+  // internal DRAM (16 x 24 bytes); the retired-region table is PSRAM.
 #define TSDB_EPOCH_SLOTS 16
   _Atomic uint32_t reclaim_epoch;
   struct {
     TaskHandle_t _Atomic owner;
     _Atomic uint32_t epoch;
     _Atomic bool idle;
+    int64_t wait_until_us;  // of an insert (tsdb_insert_begin()); the owner's own
   } epoch_slots[TSDB_EPOCH_SLOTS];
   struct tsdb_retired_region {
     uint32_t offset, size, epoch;
@@ -338,7 +379,14 @@ typedef struct {
     bool drop_oldest;             // an insert without space drops the oldest data
   } space;
   _Atomic uint32_t usable_free;           // as of the last allocation or reclaim
-  _Atomic TaskHandle_t reserve_exempt_task; // frees space (expiration): may use the reserves
+  // Tasks that free space may use the reserves. Set only by the holder of the
+  // maintenance slot, and by the holder of flash_write_mutex while it drops pages.
+  _Atomic TaskHandle_t maintenance_exempt, clearing_exempt;
+  uint8_t worn_sectors;                   // that cannot be erased, set aside until the next start
+  _Atomic bool records_deleted;           // since deleted records were last reclaimed
+  _Atomic uint32_t maintenance_waiters;   // tasks that wait for the maintenance slot
+  _Atomic uint32_t space_waiters;         // inserts that need a page a compaction reads: it breaks off
+  bool gave_way;                          // the last merge did; for the holder of the slot
   _Atomic uint32_t no_room_count;         // allocations refused for lack of free space
 
   // Measurement ID cache (avoids per-insert flash scan)

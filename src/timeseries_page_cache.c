@@ -90,6 +90,7 @@ bool tsdb_build_page_cache(timeseries_db_t *db) {
       unreadable++;
       continue;
     }
+    hdr.sequence_num = tsdb_page_number(&hdr);
     if (!tsdb_pagecache_batch_add(snap, offset, &hdr)) {
       ESP_LOGE(TAG, "OOM building page cache at offset 0x%08" PRIx32, offset);
       tsdb_init_fault_transient(db);
@@ -154,6 +155,23 @@ static size_t add_clone_room(const tsdb_page_cache_snapshot_t *old, uint32_t off
   return extra;
 }
 
+static _Atomic uint32_t s_pages_entered;
+
+uint32_t tsdb_pagecache_clock(void) { return atomic_load(&s_pages_entered); }
+
+bool tsdb_pagecache_same_page(timeseries_db_t *db, uint32_t at, uint32_t clock) {
+  tsdb_page_cache_snapshot_t *live = tsdb_snapshot_acquire_current(db);
+  size_t index = 0;
+  bool same = false;
+  if (live && (pagecache_find_index(live, at, &index) || index--)) {
+    const timeseries_cached_page_t *page = &live->entries[index];
+    same = at - page->offset < page->header.page_size && !tsdb_pagecache_is_placeholder(&page->header) &&
+           (int32_t)(page->entered - clock) <= 0;
+  }
+  tsdb_snapshot_release(live);
+  return same;
+}
+
 static void erase_entry(tsdb_page_cache_snapshot_t *snap, size_t index) {
   size_t tail = snap->count - index - 1;
   if (tail) memmove(snap->entries + index, snap->entries + index + 1, tail * sizeof(*snap->entries));
@@ -166,6 +184,7 @@ static void insert_entry(tsdb_page_cache_snapshot_t *snap, size_t index, uint32_
   if (tail) memmove(snap->entries + index + 1, snap->entries + index, tail * sizeof(*snap->entries));
   snap->entries[index].offset = offset;
   memcpy(&snap->entries[index].header, header, sizeof(*header));
+  snap->entries[index].entered = atomic_fetch_add(&s_pages_entered, 1) + 1;
   snap->count++;
 }
 
@@ -557,7 +576,11 @@ bool tsdb_pagecache_restore_entry(tsdb_page_cache_snapshot_t *next, const tsdb_p
                                   uint32_t offset) {
   size_t pos;
   if (!next || !base || !pagecache_find_index(base, offset, &pos)) return false;
-  return tsdb_pagecache_batch_add(next, offset, &base->entries[pos].header);
+  if (!tsdb_pagecache_batch_add(next, offset, &base->entries[pos].header)) return false;
+  // It has been here all the time (tsdb_pagecache_same_page()).
+  size_t restored;
+  if (pagecache_find_index(next, offset, &restored)) next->entries[restored].entered = base->entries[pos].entered;
+  return true;
 }
 
 bool tsdb_pagecache_commit_batch(timeseries_db_t *db, tsdb_page_cache_snapshot_t *batch) {

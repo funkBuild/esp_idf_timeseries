@@ -33,8 +33,8 @@ export TSAN_OPTIONS="suppressions=$REPO/tools/host_test/tsan.supp:history_size=7
 RUNNER=()
 [ "$SAN" = tsan ] && RUNNER=(setarch "$(uname -m)" -R)
 rc=0
-# Every process first runs the TSDB_REVIEW deterministic phases R1-R12
-# (tsdb_review_phases.c; CHURN_NO_REVIEW=1 skips them, REVIEW=<id> runs one
+# Every process first runs the TSDB_REVIEW deterministic phases R1-R25
+# (tsdb_review_phases.c, tsdb_retention_phases.c; CHURN_NO_REVIEW=1 skips them, REVIEW=<id> runs one
 # phase and exits). The churn ends with a data-correctness check (data:).
 # Default task mix: all five tasks (hb, lua, query, meta, admin). Each process
 # first runs the deterministic PROTO-TS-1b batch and race phases (CHURN_NO_RACE=1
@@ -42,10 +42,11 @@ rc=0
 export CHURN_TASKS="${CHURN_TASKS:-31}"
 # The linux FreeRTOS port blocks SIGTERM, so a hung run is killed with SIGKILL
 # (-k) after the timeout's SIGTERM is ignored; it then counts as a failure.
+# The phases take three to five minutes, more on a loaded machine.
 for seed in ${CHURN_SEEDS:-1 2 3 4 5 6}; do
   wd="$(mktemp -d)"; log="$wd/run.log"
   st=0
-  ( cd "$wd" && CHURN_SEED=$seed CHURN_SECONDS=${CHURN_SECONDS:-60} timeout -k 10 $(( ${CHURN_SECONDS:-60} + 300 )) "${RUNNER[@]}" "$ELF" </dev/null >"$log" 2>&1 ) || st=$?
+  ( cd "$wd" && CHURN_SEED=$seed CHURN_SECONDS=${CHURN_SECONDS:-60} timeout -k 10 $(( ${CHURN_SECONDS:-60} + 900 )) "${RUNNER[@]}" "$ELF" </dev/null >"$log" 2>&1 ) || st=$?
   if [ $st -ne 0 ]; then
     rc=1; echo "FAIL seed=$seed: process exited with status $st (124/137 = timeout, hung)"
     echo "--- last lines of the failed run ---"; grep -v "^progress" "$log" | tail -20

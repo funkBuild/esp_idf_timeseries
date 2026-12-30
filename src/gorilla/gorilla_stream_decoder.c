@@ -159,6 +159,11 @@ bool gorilla_decoder_get_string(gorilla_decoder_stream_t *decoder,
   return false;
 }
 
+bool gorilla_decoder_out_of_memory(const gorilla_decoder_stream_t *decoder) {
+  return decoder && decoder->stream_type == GORILLA_STREAM_STRING &&
+         string_stream_decoder_out_of_memory((const StringStreamDecoder *)decoder->decoder_impl);
+}
+
 bool gorilla_decoder_skip_value(gorilla_decoder_stream_t *decoder) {
   if (!decoder || !decoder->decoder_impl) {
     return false;

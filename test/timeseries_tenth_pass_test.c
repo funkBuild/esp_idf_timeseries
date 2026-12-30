@@ -19,8 +19,16 @@ static unsigned delays;
 static TaskHandle_t mark_owner;
 static bool mark_failed;
 esp_err_t __real_tsdb_flash_write_byte(const esp_partition_t *, uint32_t, uint8_t);
+/* The nth marker from now on fails, once; 0: none. True if the last one did. */
+static size_t mark_countdown;
+bool tsdb_test_fail_mark(size_t nth) {
+  const bool hit = mark_countdown == 0;
+  mark_countdown = nth;
+  return hit;
+}
 esp_err_t __wrap_tsdb_flash_write_byte(const esp_partition_t *p, uint32_t offset, uint8_t value) {
   if (mark_owner == xTaskGetCurrentTaskHandle()) { mark_failed = true; return ESP_FAIL; }
+  if (mark_countdown && --mark_countdown == 0) return ESP_FAIL;
   return __real_tsdb_flash_write_byte(p, offset, value);
 }
 void __real_vTaskDelay(TickType_t);
@@ -33,9 +41,12 @@ void __wrap_vTaskDelay(TickType_t ticks) {
 esp_err_t __real_esp_partition_erase_range(const esp_partition_t *, size_t, size_t);
 bool tsdb_audit_fourteenth_erase_gate(void);
 bool tsdb_test_on_erase(const esp_partition_t *p, size_t offset, size_t length);  // timeseries_recovery_test.c
+bool tsdb_test_power_erase(const esp_partition_t *, size_t, size_t, esp_err_t *);  // timeseries_series_index_test.c
 esp_err_t __wrap_esp_partition_erase_range(const esp_partition_t *p, size_t offset, size_t length) {
   if (!tsdb_audit_fourteenth_erase_gate()) return ESP_FAIL;
   if (!tsdb_test_on_erase(p, offset, length)) return ESP_FAIL;
+  esp_err_t power_result;
+  if (tsdb_test_power_erase(p, offset, length, &power_result)) return power_result;
   if (erase_owner == xTaskGetCurrentTaskHandle()) {
     erase_owned = atomic_load(&timeseries_get_db_handle()->compaction_in_progress);
     if (fail_erase) return ESP_FAIL;

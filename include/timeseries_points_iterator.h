@@ -23,6 +23,7 @@ typedef struct {
 typedef struct {
   timeseries_db_t *db;
   bool valid;
+  bool out_of_memory; // next_value() failed for lack of memory, not for damage
 
   // Basic info
   uint16_t ts_count;
@@ -84,6 +85,8 @@ typedef struct {
  * @brief Initialize the points iterator for a column-formatted record.
  *
  * This function reads and decodes the timestamp and value blocks from flash.
+ * The points are returned in ascending time order, each time once, whatever
+ * their order in the record (timeseries_record_order.h).
  */
 bool timeseries_points_iterator_init(
     timeseries_db_t *db, uint32_t record_data_offset, uint32_t record_length,

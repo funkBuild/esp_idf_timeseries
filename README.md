@@ -68,18 +68,26 @@ Configure via `idf.py menuconfig` under **ESP IDF Timeseries Configuration**:
 | `TIMESERIES_WHEN_FULL` | Drop the oldest data | When the partition is full: keep recording by dropping the oldest data, or stop recording (inserts fail) |
 | `TIMESERIES_INSERT_RESERVE_KB` | `64` | Usable free space inserts leave for compaction and expiration (at most 1/8 of the partition) |
 | `TIMESERIES_MAINTENANCE_RESERVE_KB` | `32` | Usable free space compaction leaves for expiration (at most 1/16 of the partition) |
-| `TIMESERIES_CLEAR_FREE_KB` | `128` | Drop-oldest only: the background task expires the oldest data below this much usable free space |
-| `TIMESERIES_MAX_USAGE_PERCENT` | `0` | Drop-oldest only: also expire the oldest data above this usage (0 = off); trades capacity for flash life |
+| `TIMESERIES_CLEAR_FREE_KB` | `128` | Drop-oldest only: the background task drops the data written first below this much usable free space (at least 1/16 of the partition or 256 KB, whichever is less) |
+| `TIMESERIES_MAX_USAGE_PERCENT` | `0` | Drop-oldest only: also drop the data written first above this usage (0 = off); trades capacity for flash life |
 
 ### A full partition
 
 Compaction and expiration write before they free, so inserts leave free space
 for them (the reserves above). With *drop the oldest data* (the default), the
-background task expires the oldest data before free space runs out, and an
-insert that still finds no room drops the oldest page, which needs no free
-space at all. Records of the same series that overlap a dropped page in time
-are dropped with it, so an overwritten value never reappears. With *stop
-recording*, inserts fail once the partition is full; `timeseries_expire()`
+background task drops whole pages before free space runs out, those written
+first first, and an insert that still finds no room does the same itself. That
+needs next to no free space. A series that ends in such a page keeps its newest
+point, as long as these points fit: they are stored without compression, so hundreds
+of ended series with texts of 500 bytes or more can lose some of them. Series that
+get a point or two and never another, for example with a job number as a tag, should
+stay below 3,000 on a partition of 1 MB and 8,000 on one of 5 MB: each of them is
+stored again when its page goes. With 20,000 of them (5 MB) an insert on a full
+partition can take over 30 seconds. An overwritten value does not reappear. "Oldest" means written first: points
+filled in later for an old time stay as long as other data written then. Neither a
+long query nor a compaction holds an insert up: the query goes on without the pages
+that are gone, the compaction breaks off. If something else is in the way, an insert
+waits 5 seconds at most, then it is refused. With *stop recording*, inserts fail once the partition is full; `timeseries_expire()`
 makes room again.
 
 ## API Reference
@@ -273,8 +281,8 @@ bool timeseries_compact_force_sync(void);
 ### Expiration
 
 ```c
-// Expire the oldest 5% of the partition once usage is above 50%. On a full,
-// fragmented partition it drops the oldest page first if needed.
+// Expire the oldest 5% of the partition once usage is above 50%. If there is no
+// room for that, it drops the pages written first instead.
 bool timeseries_expire(void);
 ```
 

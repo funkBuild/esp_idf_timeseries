@@ -63,9 +63,11 @@ int __wrap_pthread_join(pthread_t thread, void **retval) {
 }
 
 void __real_free(void *ptr);
+void tsdb_audit_heap_freed(void *ptr);  // timeseries_audit_alloc.c
 void __wrap_free(void *ptr) {
     sigset_t old;
     tsdb_host_sim_block_signals(&old);
+    tsdb_audit_heap_freed(ptr);
     __real_free(ptr);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
 }

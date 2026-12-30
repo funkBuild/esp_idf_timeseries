@@ -13,6 +13,13 @@ uint32_t tsdb_pagecache_get_total_active_size(timeseries_db_t *db);
 uint32_t tsdb_pagecache_get_page_size(timeseries_db_t *db,
                                       uint32_t page_offset);
 bool tsdb_pagecache_clear(timeseries_db_t *db);
+/* For whoever keeps offsets into pages without holding on to them
+ * (tsdb_epoch_idle()): take the clock along with the offsets. As long as
+ * tsdb_pagecache_same_page() says so, the live page that covers `at` is the one
+ * that was there at that time. If the caller's epoch slot was active before it
+ * asked, it can read that page until it is idle again. */
+uint32_t tsdb_pagecache_clock(void);
+bool tsdb_pagecache_same_page(timeseries_db_t *db, uint32_t at, uint32_t clock);
 
 // Batch API for compaction: a journal of the compaction's own cache changes
 // (entries = pages it sets, removed_offsets = pages it removes; the last

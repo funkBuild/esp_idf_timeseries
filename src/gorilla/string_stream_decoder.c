@@ -33,6 +33,7 @@ struct StringStreamDecoder {
 
   bool finished;     /* If the user called finish or if we hit Z_STREAM_END. */
   bool stream_ended; /* True if inflate() returned Z_STREAM_END. */
+  bool out_of_memory; /* A string, or zlib's window, could not be allocated. */
 
   uint8_t in_buffer[STRING_DECODER_IN_CHUNK_SIZE];
   size_t in_buffer_size; /* How many bytes are currently in in_buffer. */
@@ -120,6 +121,7 @@ static bool read_uncompressed_bytes(StringStreamDecoder *dec, uint8_t *dst,
       /* We might still have produced some data in this call. */
     } else if (ret != Z_OK && ret != Z_BUF_ERROR && ret != Z_STREAM_END) {
       ESP_LOGE(TAG, "inflate() failed: %d", ret);
+      if (ret == Z_MEM_ERROR) dec->out_of_memory = true;
       return false;
     }
 
@@ -263,6 +265,7 @@ bool string_stream_decoder_get_value(StringStreamDecoder *dec,
   uint8_t *buf = (uint8_t *)malloc(str_len + 1);
   if (!buf) {
     ESP_LOGE(TAG, "OOM for string data of length %u", (unsigned int)length);
+    dec->out_of_memory = true;
     return false;
   }
 
@@ -279,6 +282,10 @@ bool string_stream_decoder_get_value(StringStreamDecoder *dec,
   *out_data = buf;
   *out_length = str_len;
   return true;
+}
+
+bool string_stream_decoder_out_of_memory(const StringStreamDecoder *dec) {
+  return dec && dec->out_of_memory;
 }
 
 bool string_stream_decoder_skip_value(StringStreamDecoder *dec) {

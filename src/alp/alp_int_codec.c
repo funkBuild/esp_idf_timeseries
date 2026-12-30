@@ -146,9 +146,16 @@ size_t alp_encode_int(const int64_t *values, size_t count, uint8_t **out) {
  * Unpacks FFOR-packed deltas per block, then applies a running prefix-sum
  * starting from the anchor value stored in the stream header.
  */
-__attribute__((optimize("O3")))
 bool alp_decode_int(const uint8_t * restrict data, size_t data_len,
                     int64_t * restrict out, size_t count) {
+    bool out_of_memory;
+    return alp_decode_int_checked(data, data_len, out, count, &out_of_memory);
+}
+
+__attribute__((optimize("O3")))
+bool alp_decode_int_checked(const uint8_t * restrict data, size_t data_len,
+                            int64_t * restrict out, size_t count, bool *out_of_memory) {
+    *out_of_memory = false;
     if (!data || !out || count == 0) return false;
 
     const uint8_t *p   = data;
@@ -206,7 +213,10 @@ bool alp_decode_int(const uint8_t * restrict data, size_t data_len,
         if (packed_words > 0 && ((uintptr_t)p & 7u) != 0) {
             if (!aligned_buf) {
                 aligned_buf = (uint64_t *)malloc((ALP_INT_BLOCK_SIZE + 1) * sizeof(uint64_t));
-                if (!aligned_buf) goto fail;
+                if (!aligned_buf) {
+                    *out_of_memory = true;
+                    goto fail;
+                }
             }
             memcpy(aligned_buf, p, packed_words * 8);
             packed_ptr = aligned_buf;
@@ -222,7 +232,10 @@ bool alp_decode_int(const uint8_t * restrict data, size_t data_len,
             /* Partial block: heap-allocate scratch on first need */
             if (!scratch) {
                 scratch = (int64_t *)malloc(ALP_INT_BLOCK_SIZE * sizeof(int64_t));
-                if (!scratch) goto fail;
+                if (!scratch) {
+                    *out_of_memory = true;
+                    goto fail;
+                }
             }
             alp_ffor_unpack(packed_ptr, block_count,
                             for_base, bw, scratch);

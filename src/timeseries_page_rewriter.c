@@ -27,7 +27,9 @@ static bool write_initial_page_header(timeseries_page_rewriter_t *rewriter) {
   hdr.page_state = TIMESERIES_PAGE_STATE_FREE;
   // Atomic increment to avoid duplicate sequence numbers across concurrent
   // page allocations (the field is _Atomic but ++ is a non-atomic RMW).
-  hdr.sequence_num = atomic_fetch_add(&rewriter->db->sequence_num, 1) + 1;
+  hdr.sequence_num = rewriter->place.sequence ? rewriter->place.sequence
+                                              : atomic_fetch_add(&rewriter->db->sequence_num, 1) + 1;
+  if (rewriter->place.in_order) hdr.order_mark = TSDB_PAGE_IN_ORDER;
   hdr.field_data_level = rewriter->level;
   hdr.page_size = rewriter->capacity;
   if (esp_partition_write(rewriter->db->partition, rewriter->base_offset, &hdr,
@@ -45,10 +47,12 @@ bool timeseries_page_rewriter_start(timeseries_db_t *db, uint8_t level,
   if (!rewriter) {
     return false;
   }
-  // Preserve batch_snapshot that may have been set before init
+  // Preserve what may have been set before init
   tsdb_page_cache_snapshot_t *saved_batch = rewriter->batch_snapshot;
+  const tsdb_page_place_t place = rewriter->place;
   memset(rewriter, 0, sizeof(*rewriter));
   rewriter->batch_snapshot = saved_batch;
+  rewriter->place = place;
   rewriter->db = db;
   rewriter->level = level;
   rewriter->finalized = true;
@@ -110,7 +114,7 @@ bool timeseries_page_rewriter_write_field_data(
     timeseries_page_header_t header;
     if (sizeof(header) > partition->size - old_page_ofs ||
         esp_partition_read(partition, old_page_ofs, &header, sizeof(header)) != ESP_OK) goto fail;
-    revision = tsdb_legacy_revision(header.sequence_num, source + sizeof(*fd_hdr));
+    revision = tsdb_legacy_revision(tsdb_page_number(&header), source + sizeof(*fd_hdr));
     rewritten.flags &= ~TSDB_FIELDDATA_FLAG_REVISION;
     rewritten.flags |= TSDB_FIELDDATA_FLAG_REVISION_VECTOR;
     rewritten.record_length += sizeof(revision);

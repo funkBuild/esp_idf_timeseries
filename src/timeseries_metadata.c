@@ -45,6 +45,29 @@ static inline bool tsdb_measurement_id_plausible(uint32_t id) { return id < TSDB
 static bool tsdb_create_empty_metadata_page(timeseries_db_t* db, uint32_t page_offset);
 static uint32_t tsdb_compact_metadata_page(timeseries_db_t* db, uint32_t page_offset, uint32_t *out_new_offset);
 
+/* A key of the index: "id:first:second", "id:first" (second NULL) or "id:" (both
+ * NULL). As snprintf(), which takes 1 KB of the stack: returns the full length,
+ * writes what fits, and a NUL. */
+static int index_key(char* key, size_t size, uint32_t measurement_id, const char* first, const char* second) {
+  char number[10];
+  size_t digit = sizeof(number), length = 0;
+  do number[--digit] = (char)('0' + measurement_id % 10);
+  while (measurement_id /= 10);
+  const struct {
+    const char* text;
+    size_t length;
+  } parts[] = {{number + digit, sizeof(number) - digit},
+               {":", 1},
+               {first, first ? strlen(first) : 0},
+               {":", second ? 1 : 0},
+               {second, second ? strlen(second) : 0}};
+  for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); length += parts[i++].length)
+    if (length < size && parts[i].length)
+      memcpy(key + length, parts[i].text, parts[i].length < size - length ? parts[i].length : size - length);
+  if (size) key[length < size ? length : size - 1] = '\0';
+  return (int)length;
+}
+
 /* Open a page for a READ-ONLY scan: the page is copied to RAM with one flash
  * read and entries are served from the copy (one read per page instead of one
  * to three per entry). Falls back to per-entry flash reads if the copy cannot
@@ -67,7 +90,7 @@ static bool tsdb_meta_scan_open(timeseries_db_t* db, uint32_t page_offset, uint3
 static bool tsdb_meta_append_offset(timeseries_db_t* db, uint32_t page_offset, uint32_t page_size, uint32_t need,
                                     uint32_t* out_entry_offset) {
   timeseries_entity_iterator_t it;
-  if (!timeseries_entity_iterator_init(db, page_offset, page_size, &it)) return false;
+  if (!tsdb_meta_scan_open(db, page_offset, page_size, &it)) return false;
   uint32_t last = it.offset;
   timeseries_entry_header_t hdr;
   while (timeseries_entity_iterator_next(&it, &hdr)) last = it.offset;
@@ -118,7 +141,8 @@ static bool tsdb_find_metadata_pages(timeseries_db_t* db, tsdb_meta_pages_t* lis
 
 typedef enum {
   TSDB_META_WALK_NO_PAGES, /* page lookup failed, or no metadata pages */
-  TSDB_META_WALK_DONE,     /* every page was visited */
+  TSDB_META_WALK_DONE,     /* every entry was visited */
+  TSDB_META_WALK_INCOMPLETE, /* some could not be read; the others were visited */
   TSDB_META_WALK_STOPPED,  /* the visitor stopped the walk */
 } tsdb_meta_walk_result_t;
 
@@ -128,8 +152,7 @@ typedef bool (*tsdb_meta_visit_fn)(timeseries_entity_iterator_t* it, const times
                                    void* ctx);
 
 /* Read-only walk over every active metadata page, in page order, handing
- * the visitor each valid entry of one key type. A page whose iterator
- * cannot be opened is skipped. */
+ * the visitor each valid entry of one key type. */
 static tsdb_meta_walk_result_t tsdb_meta_walk(timeseries_db_t* db, timeseries_keytype_t key_type,
                                               tsdb_meta_visit_fn visit, void* ctx);
 
@@ -147,12 +170,24 @@ static bool tsdb_retire_replaced_entry(timeseries_db_t* db, uint32_t gen_before,
                                        uint32_t entry_offset, timeseries_keytype_t key_type, const char* key_str,
                                        const unsigned char* old_value, size_t old_value_len);
 
-static bool tsdb_create_new_index_entry(timeseries_db_t* db, uint32_t page_offset, timeseries_keytype_t key_type,
-                                        const char* key_str, const unsigned char* series_ids, size_t series_ids_len);
+/* Most series IDs the writer puts into one index entry; further series of the
+ * same key go into further entries with that key, and every reader merges
+ * them. 250 IDs are about half a page. An entry is extended by writing a
+ * longer copy and deleting the shorter one, so the limit bounds what one new
+ * series costs, and a full entry always fits an empty page. Earlier firmware
+ * kept one entry per key with up to 509 IDs; such an entry counts as full. */
+#define TSDB_INDEX_ENTRY_MAX_IDS 250u
+#define TSDB_INDEX_KEY_MAX 128u /* buffer size, with the terminating NUL */
+_Static_assert(sizeof(timeseries_page_header_t) + sizeof(timeseries_entry_header_t) + TSDB_INDEX_KEY_MAX - 1 +
+                       TSDB_INDEX_ENTRY_MAX_IDS * 16 <= TIMESERIES_METADATA_PAGE_SIZE,
+               "a full index entry must fit an empty metadata page");
 
-static bool tsdb_upsert_seriesid_list_entry(timeseries_db_t* db, timeseries_keytype_t target_key_type,
-                                            const uint32_t* meta_offsets, size_t meta_count, const char* key_str,
-                                            const unsigned char series_id[16]);
+#define TSDB_NO_PAGE UINT32_MAX
+static bool tsdb_place_index_entry(timeseries_db_t* db, timeseries_keytype_t key_type, const char* key_str,
+                                   const unsigned char* series_ids, size_t series_id_count, uint32_t first_page,
+                                   uint32_t avoid_page);
+static bool tsdb_index_series(timeseries_db_t* db, timeseries_keytype_t key_type, const char* key_str,
+                              const unsigned char series_id[16]);
 
 static inline size_t hash_series_id(const unsigned char series_id[16], size_t cache_size);
 
@@ -162,12 +197,6 @@ static bool tsdb_type_cache_get(timeseries_db_t* db, const unsigned char series_
                                 timeseries_field_type_e* out_type);
 static void tsdb_type_cache_store(timeseries_db_t* db, const unsigned char series_id[16],
                                   timeseries_field_type_e type);
-
-static bool tsdb_upsert_tagindex_entry(timeseries_db_t* db, const uint32_t* meta_offsets, size_t meta_count,
-                                       const char* key_str, const unsigned char series_id[16]);
-
-static bool tsdb_upsert_fieldlist_entry(timeseries_db_t* db, const uint32_t* meta_offsets, size_t meta_count,
-                                        const char* key_str, const unsigned char series_id[16]);
 
 // -----------------------------------------------------------------------------
 // Public API Implementations
@@ -202,6 +231,7 @@ bool tsdb_load_pages_into_memory(timeseries_db_t* db) {
   }
   ESP_LOGV(TAG, "Scanning 'storage' partition for existing TSDB pages...");
 
+  db->worn_sectors = 0;
   if (!tsdb_build_page_cache(db)) {
     ESP_LOGE(TAG, "Failed to build page cache");
     return false;
@@ -263,18 +293,20 @@ bool tsdb_load_pages_into_memory(timeseries_db_t* db) {
   return true;
 }
 
-bool tsdb_find_measurement_id(timeseries_db_t* db, const char* measurement_name, uint32_t* out_id) {
+tsdb_lookup_t tsdb_lookup_measurement_id(timeseries_db_t* db, const char* measurement_name, uint32_t* out_id) {
   if (!db || !measurement_name || !out_id) {
-    return false;
+    return TSDB_LOOKUP_FAILED;
   }
 
   TSDB_META_PAGES(meta_list);
   const uint32_t* meta_offsets = NULL;
   size_t meta_count = 0;
-  if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count) || meta_count == 0) {
+  if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count)) return TSDB_LOOKUP_FAILED;
+  if (meta_count == 0) {
     ESP_LOGW(TAG, "No metadata pages found to search for measurement '%s'.", measurement_name);
-    return false;
+    return TSDB_LOOKUP_ABSENT;
   }
+  bool complete = true;
 
   // For each active metadata page offset
   for (size_t i = 0; i < meta_count; i++) {
@@ -285,6 +317,7 @@ bool tsdb_find_measurement_id(timeseries_db_t* db, const char* measurement_name,
     timeseries_entity_iterator_t ent_iter;
     if (!tsdb_meta_scan_open(db, page_offset, page_size, &ent_iter)) {
       ESP_LOGW(TAG, "Failed to init entity iterator for meta offset=0x%08" PRIx32, page_offset);
+      complete = false;
       continue;
     }
 
@@ -311,7 +344,8 @@ bool tsdb_find_measurement_id(timeseries_db_t* db, const char* measurement_name,
         if (e_hdr.key_len < 256) {
           char *key_buf = (char *)malloc(256);
           if (!key_buf) {
-            ESP_LOGE(TAG, "OOM allocating key_buf in tsdb_find_measurement_id");
+            ESP_LOGE(TAG, "OOM allocating key_buf in tsdb_lookup_measurement_id");
+            complete = false;
             continue;
           }
           // read the key + the value
@@ -331,18 +365,23 @@ bool tsdb_find_measurement_id(timeseries_db_t* db, const char* measurement_name,
             *out_id = val;
             free(key_buf);
             timeseries_entity_iterator_deinit(&ent_iter);
-            return true;
+            return TSDB_LOOKUP_FOUND;
           }
           free(key_buf);
         }
       }
     }
 
+    if (ent_iter.read_error) complete = false;
     timeseries_entity_iterator_deinit(&ent_iter);
   }
 
   // Not found in any metadata page
-  return false;
+  return complete ? TSDB_LOOKUP_ABSENT : TSDB_LOOKUP_FAILED;
+}
+
+bool tsdb_find_measurement_id(timeseries_db_t* db, const char* measurement_name, uint32_t* out_id) {
+  return tsdb_lookup_measurement_id(db, measurement_name, out_id) == TSDB_LOOKUP_FOUND;
 }
 
 bool tsdb_create_measurement_id(timeseries_db_t* db, const char* measurement_name, uint32_t* out_id) {
@@ -484,13 +523,63 @@ bool tsdb_find_max_measurement_id(timeseries_db_t *db, uint32_t *out_max) {
 }
 
 
+/* True when the page was read to its end and none of its entries is live. An
+ * entry header that overflows the page (cut short by a reset) also ends the
+ * iteration, but what follows it is unknown: such a page is not empty. */
+static bool metadata_page_is_empty(timeseries_db_t* db, uint32_t page_offset) {
+  timeseries_entity_iterator_t it;
+  if (!tsdb_meta_scan_open(db, page_offset, TIMESERIES_METADATA_PAGE_SIZE, &it)) return false;
+  timeseries_entry_header_t hdr;
+  bool live = false;
+  while (!live && timeseries_entity_iterator_next(&it, &hdr)) {
+    live = hdr.delete_marker == TIMESERIES_DELETE_MARKER_VALID;
+  }
+  const bool read_error = it.read_error;
+  const uint32_t end = it.offset;
+  timeseries_entity_iterator_deinit(&it);
+  if (live || read_error) return false;
+  if (end + sizeof(hdr) > TIMESERIES_METADATA_PAGE_SIZE) return true;
+  uint8_t tail[sizeof(hdr)];
+  if (esp_partition_read(db->partition, page_offset + end, tail, sizeof(tail)) != ESP_OK) return false;
+  for (size_t i = 0; i < sizeof(tail); i++) {
+    if (tail[i] != 0xFF) return false;
+  }
+  return true;
+}
+
+void tsdb_release_empty_metadata_pages(timeseries_db_t* db) {
+  TSDB_META_PAGES(meta_list);
+  const uint32_t* meta_offsets = NULL;
+  size_t meta_count = 0;
+  if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count)) {
+    return;  // the next start tries again
+  }
+  size_t left = meta_count;
+  for (size_t p = 0; p < meta_count && left > 1; p++) {
+    if (!metadata_page_is_empty(db, meta_offsets[p])) continue;
+    // Out of the cache first: a page that is obsolete on flash must not
+    // receive entries any more. The other way round, a page that stays active
+    // on flash is found empty again by the next start.
+    if (!tsdb_pagecache_remove_entry(db, meta_offsets[p])) continue;
+    if (tsdb_flash_write_byte(db->partition, meta_offsets[p] + offsetof(timeseries_page_header_t, page_state),
+                              TIMESERIES_PAGE_STATE_OBSOLETE) != ESP_OK) {
+      ESP_LOGW(TAG, "Failed marking empty metadata page @0x%08" PRIx32 " obsolete", meta_offsets[p]);
+    }
+    left--;
+  }
+  if (left < meta_count) {
+    ESP_LOGW(TAG, "Released %zu empty metadata page(s), %zu in use", meta_count - left, left);
+  }
+}
+
 /**
  * @brief Lookup an existing field type in metadata for the given series_id.
  *
  * @param db          The DB context
  * @param series_id   16-byte unique identifier for the series
  * @param out_type    If found, store the existing type here
- * @return true if found a match, false if not found or error
+ * @return Found, certainly absent, or unknown: the metadata could not be read
+ *         to the end.
  */
 static tsdb_series_type_status_t scan_series_type(timeseries_db_t* db, const unsigned char series_id[16],
                                                   timeseries_field_type_e* out_type) {
@@ -523,7 +612,10 @@ static tsdb_series_type_status_t scan_series_type(timeseries_db_t* db, const uns
           complete = false;
           continue;
         }
-        if (memcmp(key_buf, series_id, 16) == 0) {
+        // A type that does not exist was cut short by a power failure: the
+        // series has none yet. Taken for one, it would refuse every point and
+        // make the field unreadable for all of its series.
+        if (stored_type <= TIMESERIES_FIELD_TYPE_STRING && memcmp(key_buf, series_id, 16) == 0) {
           *out_type = (timeseries_field_type_e)stored_type;
           timeseries_entity_iterator_deinit(&ent_iter);
           return TSDB_SERIES_TYPE_FOUND;
@@ -564,7 +656,9 @@ bool tsdb_ensure_series_type_in_metadata(timeseries_db_t* db, const unsigned cha
 
   // 1) Check RAM cache first, then fall back to flash scan
   timeseries_field_type_e existing_type;
-  if (tsdb_lookup_series_type_cached(db, series_id, &existing_type)) {
+  const tsdb_series_type_status_t known = tsdb_lookup_series_type_status(db, series_id, &existing_type);
+  if (known == TSDB_SERIES_TYPE_UNKNOWN) return false;  // a second, different type would be stored
+  if (known == TSDB_SERIES_TYPE_FOUND) {
     // found existing
     if (existing_type != field_type) {
       ESP_LOGE(TAG, "SeriesID conflict: existing type=%d, new=%d", (int)existing_type, (int)field_type);
@@ -651,6 +745,16 @@ bool tsdb_ensure_series_type_in_metadata(timeseries_db_t* db, const unsigned cha
   return false;
 }
 
+bool tsdb_index_keys_fit(uint32_t measurement_id, const char** tag_keys, const char** tag_values, size_t num_tags,
+                         const char* field_name) {
+  for (size_t i = 0; i < num_tags; i++) {
+    const int n = index_key(NULL, 0, measurement_id, tag_keys[i], tag_values[i]);
+    if (n < 0 || (size_t)n >= TSDB_INDEX_KEY_MAX) return false;
+  }
+  const int n = field_name ? index_key(NULL, 0, measurement_id, field_name, NULL) : 0;
+  return n >= 0 && (size_t)n < TSDB_INDEX_KEY_MAX;
+}
+
 bool tsdb_index_tags_for_series(timeseries_db_t* db, uint32_t measurement_id, const char** tag_keys,
                                 const char** tag_values, size_t num_tags, const unsigned char series_id[16]) {
   if (!db || !series_id) {
@@ -660,222 +764,16 @@ bool tsdb_index_tags_for_series(timeseries_db_t* db, uint32_t measurement_id, co
     return true;
   }
 
-  // Limit batch size to keep stack usage bounded
-  if (num_tags > 16) {
-    // Fall back to per-tag upsert for unusually large tag sets. An upsert can
-    // relocate a metadata page, so the page list is re-read for every tag.
-    TSDB_META_PAGES(meta_list);
-    const uint32_t* meta_offsets = NULL;
-    size_t meta_count = 0;
-    for (size_t i = 0; i < num_tags; i++) {
-      if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count) || meta_count == 0) {
-        return false;
-      }
-      char key_buf[128];
-      int n = snprintf(key_buf, sizeof(key_buf), "%" PRIu32 ":%s:%s", measurement_id, tag_keys[i], tag_values[i]);
-      if (n < 0 || (size_t)n >= sizeof(key_buf)) return false;
-      if (!tsdb_upsert_tagindex_entry(db, meta_offsets, meta_count, key_buf, series_id)) return false;
-    }
-    return true;
-  }
-
-  // Build all tag key strings upfront (heap-allocated to avoid 2KB stack pressure)
-  char* tag_key_bufs = malloc(num_tags * 128);
-  if (!tag_key_bufs) {
-    return false;
-  }
-  size_t tag_key_lens[16];
-  bool tag_done[16];  // true once found/updated
+  // Index nothing for a tag set that cannot be stored completely.
+  if (!tsdb_index_keys_fit(measurement_id, tag_keys, tag_values, num_tags, NULL)) return false;
   for (size_t i = 0; i < num_tags; i++) {
-    int n = snprintf(tag_key_bufs + i * 128, 128, "%" PRIu32 ":%s:%s",
-                     measurement_id, tag_keys[i], tag_values[i]);
-    if (n < 0 || (size_t)n >= 128) {
-      free(tag_key_bufs);
-      return false;
-    }
-    tag_key_lens[i] = (size_t)n;
-    tag_done[i] = false;
-  }
-
-  TSDB_META_PAGES(meta_list);
-  const uint32_t* meta_offsets = NULL;
-  size_t meta_count = 0;
-  // Single scan: iterate each metadata page once, checking all pending tags.
-  // A replacement that relocates a metadata page retires meta_offsets[] and
-  // the page ent_iter walks, so the scan restarts from a fresh page list; the
-  // tag just replaced is already marked done, so at most num_tags restarts.
-rescan:
-  if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count) || meta_count == 0) {
-    ESP_LOGE(TAG, "No active metadata pages for tag indexing");
-    free(tag_key_bufs);
-    return false;
-  }
-
-  for (size_t p = 0; p < meta_count; p++) {
-    // Check if all tags are done
-    bool all_done = true;
-    for (size_t t = 0; t < num_tags; t++) {
-      if (!tag_done[t]) { all_done = false; break; }
-    }
-    if (all_done) break;
-
-    timeseries_entity_iterator_t ent_iter;
-    if (!timeseries_entity_iterator_init(db, meta_offsets[p], TIMESERIES_METADATA_PAGE_SIZE, &ent_iter)) {
-      continue;
-    }
-
-    timeseries_entry_header_t e_hdr;
-    while (timeseries_entity_iterator_next(&ent_iter, &e_hdr)) {
-      if (e_hdr.key_type != TIMESERIES_KEYTYPE_TAGINDEX ||
-          e_hdr.delete_marker != TIMESERIES_DELETE_MARKER_VALID ||
-          (e_hdr.value_len % 16 != 0)) {
-        continue;
-      }
-
-      // Check this entry against all pending tags
-      for (size_t t = 0; t < num_tags; t++) {
-        if (tag_done[t] || e_hdr.key_len != tag_key_lens[t]) continue;
-
-        if (e_hdr.value_len == 0) continue;
-
-        char stored_key[128];
-        if (e_hdr.key_len >= sizeof(stored_key)) continue;
-        size_t series_count = e_hdr.value_len / 16;
-        unsigned char* all_series_ids = malloc(e_hdr.value_len);
-        if (!all_series_ids) {
-          timeseries_entity_iterator_deinit(&ent_iter);
-          free(tag_key_bufs);
-          return false;
-        }
-
-        if (!timeseries_entity_iterator_read_data(&ent_iter, &e_hdr, stored_key, all_series_ids)) {
-          free(all_series_ids);
-          continue;
-        }
-        stored_key[tag_key_lens[t]] = '\0';
-
-        if (strcmp(stored_key, tag_key_bufs + t * 128) != 0) {
-          free(all_series_ids);
-          continue;
-        }
-
-        // Found matching entry for tag t
-        tag_done[t] = true;
-
-        bool already_present = false;
-        for (size_t s = 0; s < series_count; s++) {
-          if (memcmp(all_series_ids + s * 16, series_id, 16) == 0) {
-            already_present = true;
-            break;
-          }
-        }
-
-        if (!already_present) {
-          size_t new_size = (series_count + 1) * 16;
-          unsigned char* new_ids = malloc(new_size);
-          if (!new_ids) {
-            free(all_series_ids);
-            timeseries_entity_iterator_deinit(&ent_iter);
-            free(tag_key_bufs);
-            return false;
-          }
-          memcpy(new_ids, all_series_ids, series_count * 16);
-          memcpy(new_ids + series_count * 16, series_id, 16);
-
-          const uint32_t gen_before = db->metadata_page_gen;
-          bool entry_created = tsdb_create_new_index_entry(
-              db, meta_offsets[p], TIMESERIES_KEYTYPE_TAGINDEX,
-              tag_key_bufs + t * 128, new_ids, new_size);
-          if (!entry_created) {
-            for (size_t q = 0; q < meta_count && !entry_created; q++) {
-              if (meta_offsets[q] != meta_offsets[p]) {
-                entry_created = tsdb_create_new_index_entry(
-                    db, meta_offsets[q], TIMESERIES_KEYTYPE_TAGINDEX,
-                    tag_key_bufs + t * 128, new_ids, new_size);
-              }
-            }
-          }
-          if (!entry_created && timeseries_metadata_create_page(db)) {
-            TSDB_META_PAGES(new_list);
-            const uint32_t* new_offsets = NULL;
-            size_t new_count = 0;
-            if (tsdb_find_metadata_pages(db, &new_list, &new_offsets, &new_count)) {
-              for (size_t q = 0; q < new_count && !entry_created; q++) {
-                entry_created = tsdb_create_new_index_entry(
-                    db, new_offsets[q], TIMESERIES_KEYTYPE_TAGINDEX,
-                    tag_key_bufs + t * 128, new_ids, new_size);
-              }
-            }
-          }
-          free(new_ids);
-
-          if (!entry_created) {
-            free(all_series_ids);
-            timeseries_entity_iterator_deinit(&ent_iter);
-            free(tag_key_bufs);
-            return false;
-          }
-
-          if (!tsdb_retire_replaced_entry(db, gen_before, meta_offsets[p], ent_iter.current_entry_offset,
-                                          TIMESERIES_KEYTYPE_TAGINDEX, tag_key_bufs + t * 128,
-                                          all_series_ids, series_count * 16)) {
-            ESP_LOGE(TAG, "Failed to retire old tag-index entry after replacement");
-            free(all_series_ids);
-            timeseries_entity_iterator_deinit(&ent_iter);
-            free(tag_key_bufs);
-            return false;
-          }
-          if (db->metadata_page_gen != gen_before) {
-            free(all_series_ids);
-            timeseries_entity_iterator_deinit(&ent_iter);
-            goto rescan;
-          }
-        }
-
-        free(all_series_ids);
-        break;  // This entry matched one tag; move to next entry
-      }  // for each pending tag
-    }  // while next entity
-
-    timeseries_entity_iterator_deinit(&ent_iter);
-  }  // for each metadata page
-
-  // Create new entries for tags not found in any page. Creating one can
-  // relocate a metadata page, so the page list is re-read for every tag.
-  for (size_t t = 0; t < num_tags; t++) {
-    if (tag_done[t]) continue;
-
-    bool created = false;
-    if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count)) {
-      ESP_LOGE(TAG, "Metadata page lookup failed while indexing tag '%s'", tag_key_bufs + t * 128);
-      free(tag_key_bufs);
-      return false;
-    }
-    for (size_t p = 0; p < meta_count && !created; p++) {
-      created = tsdb_create_new_index_entry(
-          db, meta_offsets[p], TIMESERIES_KEYTYPE_TAGINDEX,
-          tag_key_bufs + t * 128, series_id, 16);
-    }
-    if (!created && timeseries_metadata_create_page(db)) {
-      TSDB_META_PAGES(new_list);
-      const uint32_t* new_offsets = NULL;
-      size_t new_count = 0;
-      if (tsdb_find_metadata_pages(db, &new_list, &new_offsets, &new_count)) {
-        for (size_t p = 0; p < new_count && !created; p++) {
-          created = tsdb_create_new_index_entry(
-              db, new_offsets[p], TIMESERIES_KEYTYPE_TAGINDEX,
-              tag_key_bufs + t * 128, series_id, 16);
-        }
-      }
-    }
-    if (!created) {
-      ESP_LOGE(TAG, "Failed to create tag index entry for '%s'", tag_key_bufs + t * 128);
-      free(tag_key_bufs);
+    char key_buf[TSDB_INDEX_KEY_MAX];
+    index_key(key_buf, sizeof(key_buf), measurement_id, tag_keys[i], tag_values[i]);
+    if (!tsdb_index_series(db, TIMESERIES_KEYTYPE_TAGINDEX, key_buf, series_id)) {
+      ESP_LOGE(TAG, "Failed to index tag '%s'", key_buf);
       return false;
     }
   }
-
-  free(tag_key_bufs);
   return true;
 }
 
@@ -904,7 +802,7 @@ static uint32_t tsdb_compact_metadata_page(timeseries_db_t* db, uint32_t page_of
 
   // First pass: count live vs deleted entries and total live data size
   timeseries_entity_iterator_t ent_iter;
-  if (!timeseries_entity_iterator_init(db, page_offset, page_size, &ent_iter)) {
+  if (!tsdb_meta_scan_open(db, page_offset, page_size, &ent_iter)) {
     return 0;
   }
 
@@ -919,7 +817,10 @@ static uint32_t tsdb_compact_metadata_page(timeseries_db_t* db, uint32_t page_of
       deleted_data_size += entry_size;
     }
   }
+  // Entries behind a read error are not counted: the copy would lose them.
+  const bool counted = !ent_iter.read_error;
   timeseries_entity_iterator_deinit(&ent_iter);
+  if (!counted) return 0;
 
   if (deleted_data_size == 0) {
     return 0;  // Nothing to compact
@@ -953,7 +854,8 @@ static uint32_t tsdb_compact_metadata_page(timeseries_db_t* db, uint32_t page_of
 
     // Read the full entry (header + key + value) from flash
     uint32_t entry_flash_offset = page_offset + ent_iter.current_entry_offset;
-    if (esp_partition_read(db->partition, entry_flash_offset, live_buf + buf_offset, entry_size) != ESP_OK) {
+    if (entry_size > live_data_size - buf_offset ||
+        esp_partition_read(db->partition, entry_flash_offset, live_buf + buf_offset, entry_size) != ESP_OK) {
       ESP_LOGE(TAG, "Failed reading entry during metadata compaction");
       free(live_buf);
       timeseries_entity_iterator_deinit(&ent_iter);
@@ -962,6 +864,11 @@ static uint32_t tsdb_compact_metadata_page(timeseries_db_t* db, uint32_t page_of
     buf_offset += entry_size;
   }
   timeseries_entity_iterator_deinit(&ent_iter);
+  if (buf_offset != live_data_size) {  // a read error ended the second pass early
+    ESP_LOGE(TAG, "Metadata page @0x%08" PRIx32 " could not be read again; not compacting it", page_offset);
+    free(live_buf);
+    return 0;
+  }
 
   // --- Two-phase commit: write new page, then mark old page obsolete ---
 
@@ -1090,7 +997,7 @@ static bool tsdb_create_empty_metadata_page(timeseries_db_t* db, uint32_t page_o
   esp_err_t err = esp_partition_write(db->partition, page_offset, &new_hdr, sizeof(new_hdr));
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "Failed to write new metadata header (err=0x%x)", err);
-    tsdb_release_reserved_region(db, page_offset, NULL);
+    tsdb_region_not_writable(db, page_offset, TIMESERIES_METADATA_PAGE_SIZE);
     return false;
   }
 
@@ -1324,36 +1231,11 @@ bool tsdb_replace_seriesid_list_entry(timeseries_db_t* db,
     return false;
   }
 
-  if (series_id_count > 0) {
-    bool created = false;
-    TSDB_META_PAGES(meta_list);
-    const uint32_t* meta_offsets = NULL;
-    size_t meta_count = 0;
-    if (tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count)) {
-      // Avoid the old page: if it fills, compaction would copy the entry being
-      // replaced and leave another live copy behind.
-      for (size_t i = 0; i < meta_count && !created; i++) {
-        if (meta_offsets[i] != old_page_offset) {
-          created = tsdb_create_new_index_entry(db, meta_offsets[i], key_type,
-                                                key, series_ids,
-                                                series_id_count * 16U);
-        }
-      }
-    }
-
-    if (!created && timeseries_metadata_create_page(db)) {
-      meta_count = 0;
-      if (tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count)) {
-        for (size_t i = 0; i < meta_count && !created; i++) {
-          if (meta_offsets[i] != old_page_offset) {
-            created = tsdb_create_new_index_entry(db, meta_offsets[i], key_type,
-                                                  key, series_ids,
-                                                  series_id_count * 16U);
-          }
-        }
-      }
-    }
-    if (!created) return false;
+  // Avoid the old page: if it fills, compaction would copy the entry being
+  // replaced and leave another live copy behind.
+  if (series_id_count > 0 && !tsdb_place_index_entry(db, key_type, key, series_ids, series_id_count, TSDB_NO_PAGE,
+                                                     old_page_offset)) {
+    return false;
   }
 
   if (!tsdb_soft_delete_entry(db, old_page_offset, old_entry_offset)) {
@@ -1363,61 +1245,80 @@ bool tsdb_replace_seriesid_list_entry(timeseries_db_t* db,
   return true;
 }
 
-static bool tsdb_create_new_index_entry(timeseries_db_t* db, uint32_t page_offset, timeseries_keytype_t key_type,
-                                        const char* key_str, const unsigned char* series_ids, size_t series_ids_len) {
-  if (!db || !key_str || !series_ids) {
-    return false;
-  }
-
-  uint32_t page_size = TIMESERIES_METADATA_PAGE_SIZE;
-
-  // Build header
-  timeseries_entry_header_t new_hdr;
-  memset(&new_hdr, 0, sizeof(new_hdr));
-  new_hdr.delete_marker = TIMESERIES_DELETE_MARKER_VALID;
-  new_hdr.key_type = key_type;
-  new_hdr.key_len = (uint16_t)strlen(key_str);
-
-  if (series_ids_len > UINT16_MAX) {
-    ESP_LOGE(TAG, "Series IDs list too large for metadata entry: %zu bytes", series_ids_len);
-    return false;
-  }
-  new_hdr.value_len = (uint16_t)series_ids_len;
-
-  // Bounds check: ensure entry fits within the metadata page
-  uint32_t total_entry_size = sizeof(new_hdr) + new_hdr.key_len + new_hdr.value_len;
+/* Writes `size` bytes of a complete entry to the end of the page, compacting
+ * the page first if that makes room. *had_room tells a failed write from a
+ * page without room. */
+static bool tsdb_append_index_entry(timeseries_db_t* db, uint32_t page_offset, const uint8_t* entry, uint32_t size,
+                                    bool* had_room) {
   uint32_t entry_offset = 0;
-  if (!tsdb_meta_append_offset(db, page_offset, page_size, total_entry_size, &entry_offset)) {
+  if (!tsdb_meta_append_offset(db, page_offset, TIMESERIES_METADATA_PAGE_SIZE, size, &entry_offset)) {
     uint32_t reclaimed = tsdb_compact_metadata_page(db, page_offset, &page_offset);
-    if (reclaimed == 0 || !tsdb_meta_append_offset(db, page_offset, page_size, total_entry_size, &entry_offset)) {
-      ESP_LOGW(TAG, "Metadata page full (even after compaction): cannot insert index entry for '%s'", key_str);
+    if (reclaimed == 0 ||
+        !tsdb_meta_append_offset(db, page_offset, TIMESERIES_METADATA_PAGE_SIZE, size, &entry_offset)) {
       return false;
     }
   }
+  *had_room = true;
+  // A single write (not atomic: the flash driver programs it in chunks;
+  // tsdb_meta_append_offset seals a torn tail).
+  return esp_partition_write(db->partition, entry_offset, entry, size) == ESP_OK;
+}
 
-  // Build the complete entry in one buffer: a single write (not atomic: the
-  // flash driver programs it in chunks; tsdb_meta_append_offset seals a torn tail)
-  uint8_t *entry_buf = malloc(total_entry_size);
-  if (!entry_buf) {
-    ESP_LOGE(TAG, "Failed to allocate %u bytes for index entry", (unsigned)total_entry_size);
+/**
+ * @brief Store one index entry: on first_page if it has room, else on any
+ *        other metadata page but avoid_page, else on a new page.
+ *
+ * Either page may be TSDB_NO_PAGE. A page is added only when no page has
+ * room. An entry that cannot be built or written would not fit a new page any
+ * better, and the caller repeats the insert: each try would leave one more
+ * empty page.
+ */
+static bool tsdb_place_index_entry(timeseries_db_t* db, timeseries_keytype_t key_type, const char* key_str,
+                                   const unsigned char* series_ids, size_t series_id_count, uint32_t first_page,
+                                   uint32_t avoid_page) {
+  timeseries_entry_header_t hdr = {
+      .delete_marker = TIMESERIES_DELETE_MARKER_VALID,
+      .key_type = key_type,
+      .key_len = (uint16_t)strlen(key_str),
+      .value_len = (uint16_t)(series_id_count * 16),
+  };
+  const uint32_t size = sizeof(hdr) + hdr.key_len + hdr.value_len;
+  if (series_id_count > UINT16_MAX / 16U || size > TIMESERIES_METADATA_PAGE_SIZE - sizeof(timeseries_page_header_t)) {
+    ESP_LOGE(TAG, "Index entry for '%s' with %zu series does not fit a metadata page", key_str, series_id_count);
     return false;
   }
-  size_t pos = 0;
-  memcpy(entry_buf + pos, &new_hdr, sizeof(new_hdr));
-  pos += sizeof(new_hdr);
-  memcpy(entry_buf + pos, key_str, new_hdr.key_len);
-  pos += new_hdr.key_len;
-  memcpy(entry_buf + pos, series_ids, series_ids_len);
-
-  esp_err_t err = esp_partition_write(db->partition, entry_offset, entry_buf, total_entry_size);
-  free(entry_buf);
-  if (err != ESP_OK) {
+  uint8_t* entry = malloc(size);
+  if (!entry) {
+    ESP_LOGE(TAG, "Failed to allocate %" PRIu32 " bytes for index entry", size);
     return false;
   }
+  memcpy(entry, &hdr, sizeof(hdr));
+  memcpy(entry + sizeof(hdr), key_str, hdr.key_len);
+  memcpy(entry + sizeof(hdr) + hdr.key_len, series_ids, hdr.value_len);
 
-  ESP_LOGV(TAG, "Created new index entry (type=%u) for '%s', value_len=%u", (unsigned)key_type, key_str,
-           (unsigned)new_hdr.value_len);
-  return true;
+  bool had_room = false;
+  bool placed = first_page != TSDB_NO_PAGE && tsdb_append_index_entry(db, first_page, entry, size, &had_room);
+  for (int attempt = 0; attempt < 2 && !placed; attempt++) {
+    if (attempt > 0 && (had_room || !timeseries_metadata_create_page(db))) {
+      break;
+    }
+    TSDB_META_PAGES(meta_list);
+    const uint32_t* meta_offsets = NULL;
+    size_t meta_count = 0;
+    if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count)) {
+      break;
+    }
+    for (size_t p = 0; p < meta_count && !placed; p++) {
+      if (meta_offsets[p] != first_page && meta_offsets[p] != avoid_page) {
+        placed = tsdb_append_index_entry(db, meta_offsets[p], entry, size, &had_room);
+      }
+    }
+  }
+  free(entry);
+  if (!placed) {
+    ESP_LOGE(TAG, "Failed to store index entry (type=%u) for '%s'", (unsigned)key_type, key_str);
+  }
+  return placed;
 }
 
 /**
@@ -1441,23 +1342,13 @@ bool tsdb_index_field_for_series(timeseries_db_t* db, uint32_t measurement_id, c
 
   // Build the key string "measurementId:fieldName"
   char key_buf[128];
-  int n = snprintf(key_buf, sizeof(key_buf), "%" PRIu32 ":%s", measurement_id, field_name);
+  int n = index_key(key_buf, sizeof(key_buf), measurement_id, field_name, NULL);
   if (n < 0 || (size_t)n >= sizeof(key_buf)) {
     ESP_LOGE(TAG, "tsdb_index_field_for_series: key_buf overflow");
     return false;
   }
 
-  // Find all active metadata pages
-  TSDB_META_PAGES(meta_list);
-  const uint32_t* meta_offsets = NULL;
-  size_t meta_count = 0;
-  if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count) || meta_count == 0) {
-    ESP_LOGE(TAG, "No active metadata page found for field index");
-    return false;
-  }
-
-  // Upsert the key => append the seriesId if it doesn't exist.
-  return tsdb_upsert_fieldlist_entry(db, meta_offsets, meta_count, key_buf, series_id);
+  return tsdb_index_series(db, TIMESERIES_KEYTYPE_FIELDLISTINDEX, key_buf, series_id);
 }
 
 static tsdb_meta_walk_result_t tsdb_meta_walk(timeseries_db_t* db, timeseries_keytype_t key_type,
@@ -1468,10 +1359,12 @@ static tsdb_meta_walk_result_t tsdb_meta_walk(timeseries_db_t* db, timeseries_ke
   if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count) || meta_count == 0) {
     return TSDB_META_WALK_NO_PAGES;
   }
+  bool complete = true;
   for (size_t p = 0; p < meta_count; p++) {
     timeseries_entity_iterator_t it;
     if (!tsdb_meta_scan_open(db, meta_offsets[p], TIMESERIES_METADATA_PAGE_SIZE, &it)) {
       ESP_LOGW(TAG, "Failed to initialize entity iterator for page offset=0x%08" PRIx32, meta_offsets[p]);
+      complete = false;
       continue;
     }
     timeseries_entry_header_t hdr;
@@ -1484,9 +1377,10 @@ static tsdb_meta_walk_result_t tsdb_meta_walk(timeseries_db_t* db, timeseries_ke
         return TSDB_META_WALK_STOPPED;
       }
     }
+    if (it.read_error) complete = false;
     timeseries_entity_iterator_deinit(&it);
   }
-  return TSDB_META_WALK_DONE;
+  return complete ? TSDB_META_WALK_DONE : TSDB_META_WALK_INCOMPLETE;
 }
 
 /* Context for the walks that collect the series IDs stored under one exact
@@ -1520,7 +1414,8 @@ static bool tsdb_visit_tag_ids(timeseries_entity_iterator_t* it, const timeserie
   unsigned char* series_ids = malloc(hdr->value_len);
   if (!series_ids) {
     ESP_LOGE(TAG, "Out of memory reading tagindex series IDs");
-    return true;
+    w->oom = true;
+    return false;
   }
   memset(stored_key, 0, sizeof(stored_key));
   if (!timeseries_entity_iterator_read_data(it, hdr, stored_key, series_ids)) {
@@ -1555,7 +1450,8 @@ static bool tsdb_visit_field_ids(timeseries_entity_iterator_t* it, const timeser
     unsigned char* nb = realloc(w->scratch, hdr->value_len);
     if (!nb) {
       ESP_LOGE(TAG, "OOM enlarging scratch buffer");
-      return true;
+      w->oom = true;
+      return false;
     }
     w->scratch = nb;
     w->scratch_cap = hdr->value_len;
@@ -1586,186 +1482,103 @@ bool tsdb_find_series_ids_for_tag(timeseries_db_t* db, uint32_t measurement_id, 
 
   // The key that identifies the tag index entry, e.g. "1234:myTag:someValue"
   char key_buf[128];
-  int n = snprintf(key_buf, sizeof(key_buf), "%" PRIu32 ":%s:%s", measurement_id, tag_key, tag_value);
+  int n = index_key(key_buf, sizeof(key_buf), measurement_id, tag_key, tag_value);
   if (n < 0 || (size_t)n >= sizeof(key_buf)) {
     ESP_LOGE(TAG, "tsdb_find_series_ids_for_tag: key_buf overflow");
     return false;
   }
 
   tsdb_key_ids_walk_t w = {.key = key_buf, .key_len = (size_t)n, .out = out_series_list};
-  if (tsdb_meta_walk(db, TIMESERIES_KEYTYPE_TAGINDEX, tsdb_visit_tag_ids, &w) == TSDB_META_WALK_NO_PAGES) {
+  tsdb_meta_walk_result_t r = tsdb_meta_walk(db, TIMESERIES_KEYTYPE_TAGINDEX, tsdb_visit_tag_ids, &w);
+  if (r == TSDB_META_WALK_NO_PAGES) {
     ESP_LOGD(TAG, "No active metadata pages for tag '%s'.", key_buf);
     return false;
   }
   // true means at least one entry was found
-  return w.found_any && !w.oom;
+  return r == TSDB_META_WALK_DONE && w.found_any;
+}
+
+/* Search of one key's index entries for a series, and for the entry it can be
+ * added to. */
+typedef struct {
+  const char* key;
+  size_t key_len;
+  const unsigned char* series_id;
+  bool present;
+  bool oom;
+  /* The first entry with room: its IDs, with space for one more (owned here) */
+  unsigned char* ids;
+  size_t count;
+  uint32_t page_offset, entry_offset;
+} tsdb_index_search_t;
+
+static bool tsdb_visit_index_entry(timeseries_entity_iterator_t* it, const timeseries_entry_header_t* hdr,
+                                   void* ctx) {
+  tsdb_index_search_t* w = ctx;
+  if (hdr->key_len != w->key_len || hdr->value_len % 16 != 0) return true;
+  char stored_key[TSDB_INDEX_KEY_MAX];
+  if (!timeseries_entity_iterator_read_data(it, hdr, stored_key, NULL) ||
+      memcmp(stored_key, w->key, w->key_len) != 0) {
+    return true;
+  }
+  const size_t count = hdr->value_len / 16;
+  unsigned char* ids = malloc((count + 1) * 16);
+  if (!ids) {
+    w->oom = true;
+    return false;
+  }
+  if (timeseries_entity_iterator_read_data(it, hdr, NULL, ids)) {
+    for (size_t i = 0; i < count && !w->present; i++) {
+      w->present = memcmp(ids + i * 16, w->series_id, 16) == 0;
+    }
+    if (!w->present && !w->ids && count < TSDB_INDEX_ENTRY_MAX_IDS) {
+      w->ids = ids;
+      w->count = count;
+      w->page_offset = it->page_offset;
+      w->entry_offset = it->current_entry_offset;
+      return true;
+    }
+  }
+  free(ids);
+  return !w->present;
 }
 
 /**
- * @brief Insert or update an index entry for either TAGINDEX or FIELDLISTINDEX,
- *        storing a list of 16-byte series IDs.
+ * @brief Make the index name series_id under key_str (at most
+ *        TSDB_INDEX_KEY_MAX - 1 characters).
  *
- * This unifies the logic from tsdb_upsert_tagindex_entry and
- * tsdb_upsert_fieldlist_entry.
+ * All entries of the key are searched before anything is written, so a series
+ * named by any of them is not added again. Otherwise the ID joins the first
+ * entry with room, or starts another entry with the same key.
  */
-static bool tsdb_upsert_seriesid_list_entry(timeseries_db_t* db, timeseries_keytype_t target_key_type,
-                                            const uint32_t* meta_offsets, size_t meta_count, const char* key_str,
-                                            const unsigned char series_id[16]) {
-  if (!db || !key_str || !series_id) {
-    return false;
+static bool tsdb_index_series(timeseries_db_t* db, timeseries_keytype_t key_type, const char* key_str,
+                              const unsigned char series_id[16]) {
+  tsdb_index_search_t w = {.key = key_str, .key_len = strlen(key_str), .series_id = series_id};
+  bool ok = false;
+  const tsdb_meta_walk_result_t r = tsdb_meta_walk(db, key_type, tsdb_visit_index_entry, &w);
+  if (r == TSDB_META_WALK_NO_PAGES) {
+    ESP_LOGE(TAG, "No active metadata pages to index '%s'", key_str);
+  } else if (r == TSDB_META_WALK_INCOMPLETE) {
+    ESP_LOGE(TAG, "Failed to read the entries of '%s'", key_str);
+  } else if (w.oom) {
+    ESP_LOGE(TAG, "Out of memory indexing '%s'", key_str);
+  } else if (w.present) {
+    ok = true;
+  } else if (!w.ids) {
+    ok = tsdb_place_index_entry(db, key_type, key_str, series_id, 1, TSDB_NO_PAGE, TSDB_NO_PAGE);
+  } else {
+    memcpy(w.ids + w.count * 16, series_id, 16);
+    const uint32_t gen_before = db->metadata_page_gen;
+    ok = tsdb_place_index_entry(db, key_type, key_str, w.ids, w.count + 1, w.page_offset, TSDB_NO_PAGE);
+    // The longer copy is stored first, so a reset in between leaves both. That,
+    // or a failure to delete the old one, only names its series twice.
+    if (ok && !tsdb_retire_replaced_entry(db, gen_before, w.page_offset, w.entry_offset, key_type, key_str, w.ids,
+                                          w.count * 16)) {
+      ESP_LOGW(TAG, "Failed to delete the replaced index entry for '%s'", key_str);
+    }
   }
-
-  bool found_existing = false;
-  bool updated = false;
-  size_t key_len = strlen(key_str);
-
-  for (size_t p = 0; p < meta_count && !updated; p++) {
-    uint32_t page_offset = meta_offsets[p];
-
-    timeseries_entity_iterator_t ent_iter;
-    if (!timeseries_entity_iterator_init(db, page_offset, TIMESERIES_METADATA_PAGE_SIZE, &ent_iter)) {
-      continue;
-    }
-
-    timeseries_entry_header_t e_hdr;
-    while (timeseries_entity_iterator_next(&ent_iter, &e_hdr)) {
-      // Skip if not the right key_type or if deleted
-      if (e_hdr.key_type != target_key_type || e_hdr.delete_marker != TIMESERIES_DELETE_MARKER_VALID) {
-        continue;
-      }
-
-      // The key must match exactly in length
-      if (e_hdr.key_len == key_len && (e_hdr.value_len % 16 == 0)) {
-        // Attempt to read the existing key + series IDs
-        char stored_key[128];
-        if (key_len >= sizeof(stored_key)) {
-          // Key is too large for our buffer => skip
-          continue;
-        }
-        memset(stored_key, 0, sizeof(stored_key));
-
-        size_t series_count = e_hdr.value_len / 16;
-        // Allocate for existing IDs + 1 extra slot so we can append in-place
-        size_t new_size = (series_count + 1) * 16;
-        unsigned char* all_series_ids = malloc(new_size);
-        if (!all_series_ids) {
-          return false;
-        }
-
-        if (!timeseries_entity_iterator_read_data(&ent_iter, &e_hdr, stored_key, all_series_ids)) {
-          free(all_series_ids);
-          continue;
-        }
-
-        stored_key[key_len] = '\0';
-        if (strcmp(stored_key, key_str) == 0) {
-          found_existing = true;
-
-          // Check if this series_id is already present
-          bool already_present = false;
-          for (size_t s = 0; s < series_count; s++) {
-            if (memcmp(all_series_ids + s * 16, series_id, 16) == 0) {
-              already_present = true;
-              break;
-            }
-          }
-
-          // If not present, append in-place (buffer already has room)
-          if (!already_present) {
-            memcpy(all_series_ids + series_count * 16, series_id, 16);
-
-            // Create new entry with new_size - try same page first, then others
-            const uint32_t gen_before = db->metadata_page_gen;
-            bool entry_created = tsdb_create_new_index_entry(db, page_offset, target_key_type, key_str, all_series_ids, new_size);
-            if (!entry_created) {
-              // Same page is full - try other pages
-              for (size_t q = 0; q < meta_count && !entry_created; q++) {
-                if (meta_offsets[q] != page_offset) {
-                  entry_created = tsdb_create_new_index_entry(db, meta_offsets[q], target_key_type, key_str, all_series_ids, new_size);
-                }
-              }
-              if (!entry_created) {
-                // All pages full - create a new metadata page
-                if (timeseries_metadata_create_page(db)) {
-                  TSDB_META_PAGES(new_list);
-                  const uint32_t* new_offsets = NULL;
-                  size_t new_count = 0;
-                  if (tsdb_find_metadata_pages(db, &new_list, &new_offsets, &new_count)) {
-                    for (size_t q = 0; q < new_count && !entry_created; q++) {
-                      entry_created = tsdb_create_new_index_entry(db, new_offsets[q], target_key_type, key_str, all_series_ids, new_size);
-                    }
-                  }
-                }
-              }
-              if (!entry_created) {
-                free(all_series_ids);
-                timeseries_entity_iterator_deinit(&ent_iter);
-                return false;
-              }
-            }
-
-            // Soft-delete the old entry (the first series_count IDs are its value)
-            if (!tsdb_retire_replaced_entry(db, gen_before, page_offset, ent_iter.current_entry_offset,
-                                            target_key_type, key_str, all_series_ids, series_count * 16)) {
-              ESP_LOGW(TAG, "Failed to soft-delete old entry: '%s'", key_str);
-            }
-            updated = true;
-            ESP_LOGD(TAG, "Appended series_id to %s entry '%s'",
-                     (target_key_type == TIMESERIES_KEYTYPE_TAGINDEX) ? "tag" : "fieldlist", key_str);
-          } else {
-            ESP_LOGD(TAG, "Series ID already present for '%s'; no rewrite", key_str);
-          }
-
-          free(all_series_ids);
-          break;  // done in this page
-        }  // if matching stored_key
-
-        free(all_series_ids);
-      }  // if key_len etc
-    }  // while next entity
-
-    timeseries_entity_iterator_deinit(&ent_iter);
-
-  }  // for meta_count
-
-  // If we never found an existing entry, create a brand-new one
-  if (!found_existing && meta_count > 0) {
-    bool created = false;
-    for (size_t p = 0; p < meta_count && !created; p++) {
-      created = tsdb_create_new_index_entry(db, meta_offsets[p], target_key_type, key_str, series_id, 16);
-    }
-    if (!created) {
-      // All existing pages full - create a new metadata page and retry
-      if (timeseries_metadata_create_page(db)) {
-        TSDB_META_PAGES(new_list);
-        const uint32_t* new_offsets = NULL;
-        size_t new_count = 0;
-        if (tsdb_find_metadata_pages(db, &new_list, &new_offsets, &new_count)) {
-          for (size_t p = 0; p < new_count && !created; p++) {
-            created = tsdb_create_new_index_entry(db, new_offsets[p], target_key_type, key_str, series_id, 16);
-          }
-        }
-      }
-      if (!created) {
-        ESP_LOGE(TAG, "Failed to create index entry for '%s' - all metadata pages full", key_str);
-        return false;
-      }
-    }
-    ESP_LOGD(TAG, "Created new index entry (type=%u) for '%s' w/ single series_id", (unsigned)target_key_type, key_str);
-  }
-
-  return true;
-}
-
-static bool tsdb_upsert_tagindex_entry(timeseries_db_t* db, const uint32_t* meta_offsets, size_t meta_count,
-                                       const char* key_str, const unsigned char series_id[16]) {
-  return tsdb_upsert_seriesid_list_entry(db, TIMESERIES_KEYTYPE_TAGINDEX, meta_offsets, meta_count, key_str, series_id);
-}
-
-static bool tsdb_upsert_fieldlist_entry(timeseries_db_t* db, const uint32_t* meta_offsets, size_t meta_count,
-                                        const char* key_str, const unsigned char series_id[16]) {
-  return tsdb_upsert_seriesid_list_entry(db, TIMESERIES_KEYTYPE_FIELDLISTINDEX, meta_offsets, meta_count, key_str,
-                                         series_id);
+  free(w.ids);
+  return ok;
 }
 
 /**
@@ -1776,20 +1589,20 @@ static bool tsdb_upsert_fieldlist_entry(timeseries_db_t* db, const uint32_t* met
  * @param field_name        The field name to match
  * @param out_series_list   A timeseries_series_id_list_t object to which
  *                          matching series IDs will be appended
- * @return true if one or more series IDs were found, false otherwise
+ * @return FOUND, or ABSENT if the field has none; FAILED if that is not known
  */
-bool tsdb_find_series_ids_for_field(timeseries_db_t* db, uint32_t measurement_id, const char* field_name,
-                                    timeseries_series_id_list_t* out_series_list) {
+tsdb_lookup_t tsdb_lookup_series_ids_for_field(timeseries_db_t* db, uint32_t measurement_id, const char* field_name,
+                                               timeseries_series_id_list_t* out_series_list) {
   if (!db || !field_name || !out_series_list) {
-    return false;
+    return TSDB_LOOKUP_FAILED;
   }
 
   // The key that identifies the field list entry, e.g. "1234:fieldName"
   char key_buf[128];
-  int n = snprintf(key_buf, sizeof(key_buf), "%" PRIu32 ":%s", measurement_id, field_name);
+  int n = index_key(key_buf, sizeof(key_buf), measurement_id, field_name, NULL);
   if (n < 0 || (size_t)n >= sizeof(key_buf)) {
-    ESP_LOGE(TAG, "tsdb_find_series_ids_for_field: key_buf overflow");
-    return false;
+    ESP_LOGE(TAG, "tsdb_lookup_series_ids_for_field: key_buf overflow");
+    return TSDB_LOOKUP_ABSENT;  // no such key can have been stored
   }
 
   tsdb_key_ids_walk_t w = {.key = key_buf, .key_len = (size_t)n, .out = out_series_list};
@@ -1797,10 +1610,15 @@ bool tsdb_find_series_ids_for_field(timeseries_db_t* db, uint32_t measurement_id
   free(w.scratch);
   if (r == TSDB_META_WALK_NO_PAGES) {
     ESP_LOGD(TAG, "No active metadata pages for field '%s'.", key_buf);
-    return false;
+    return TSDB_LOOKUP_FAILED;  // a measurement was found in one before
   }
-  // true means at least one entry was found
-  return w.found_any && !w.oom;
+  if (r != TSDB_META_WALK_DONE) return TSDB_LOOKUP_FAILED;
+  return w.found_any ? TSDB_LOOKUP_FOUND : TSDB_LOOKUP_ABSENT;
+}
+
+bool tsdb_find_series_ids_for_field(timeseries_db_t* db, uint32_t measurement_id, const char* field_name,
+                                    timeseries_series_id_list_t* out_series_list) {
+  return tsdb_lookup_series_ids_for_field(db, measurement_id, field_name, out_series_list) == TSDB_LOOKUP_FOUND;
 }
 
 /**
@@ -1841,6 +1659,7 @@ bool tsdb_list_all_measurements(timeseries_db_t* db, timeseries_string_list_t* o
 
     timeseries_entity_iterator_t ent_iter;
     if (!tsdb_meta_scan_open(db, page_offset, page_size, &ent_iter)) {
+      ok = false;
       continue;
     }
 
@@ -1878,6 +1697,7 @@ bool tsdb_list_all_measurements(timeseries_db_t* db, timeseries_string_list_t* o
       }
     }
 
+    if (ent_iter.read_error) ok = false;
     timeseries_entity_iterator_deinit(&ent_iter);
   }
 
@@ -1898,6 +1718,7 @@ bool tsdb_list_all_measurements(timeseries_db_t* db, timeseries_string_list_t* o
 typedef struct {
   uint32_t measurement_id;
   timeseries_string_list_t* out;
+  bool oom;
 } tsdb_fields_walk_t;
 
 static bool tsdb_visit_field_names(timeseries_entity_iterator_t* it, const timeseries_entry_header_t* hdr,
@@ -1913,8 +1734,9 @@ static bool tsdb_visit_field_names(timeseries_entity_iterator_t* it, const times
     dummy_series = malloc(hdr->value_len);
     if (!dummy_series) {
       // OOM: cannot safely call read_data which would write to NULL
-      ESP_LOGW(TAG, "OOM allocating dummy_series (%u bytes), skipping entry", (unsigned)hdr->value_len);
-      return true;
+      ESP_LOGW(TAG, "OOM allocating dummy_series (%u bytes)", (unsigned)hdr->value_len);
+      w->oom = true;
+      return false;
     }
   }
   bool read_ok = timeseries_entity_iterator_read_data(it, hdr, key_buf, dummy_series);
@@ -1929,9 +1751,9 @@ static bool tsdb_visit_field_names(timeseries_entity_iterator_t* it, const times
   if (!colon_ptr) return true;  // malformed key
   *colon_ptr = '\0';
   if ((uint32_t)strtoul(key_buf, NULL, 10) == w->measurement_id) {
-    tsdb_string_list_append_unique(w->out, colon_ptr + 1);
+    if (!tsdb_string_list_append_unique(w->out, colon_ptr + 1)) w->oom = true;
   }
-  return true;
+  return !w->oom;
 }
 
 bool tsdb_list_fields_for_measurement(timeseries_db_t* db, uint32_t measurement_id,
@@ -1940,11 +1762,12 @@ bool tsdb_list_fields_for_measurement(timeseries_db_t* db, uint32_t measurement_
     return false;
   }
   tsdb_fields_walk_t w = {.measurement_id = measurement_id, .out = out_fields};
-  if (tsdb_meta_walk(db, TIMESERIES_KEYTYPE_FIELDLISTINDEX, tsdb_visit_field_names, &w) ==
-      TSDB_META_WALK_NO_PAGES) {
+  tsdb_meta_walk_result_t r = tsdb_meta_walk(db, TIMESERIES_KEYTYPE_FIELDLISTINDEX, tsdb_visit_field_names, &w);
+  if (r == TSDB_META_WALK_NO_PAGES) {
     ESP_LOGD(TAG, "No active metadata pages => no fields");
     return false;
   }
+  if (r != TSDB_META_WALK_DONE) return false;  // the list may lack fields
   /* A measurement whose fields have all been deleted lists empty; that is a
    * successful lookup, not a failure. Callers that need the distinction check
    * out_fields->count. */
@@ -2017,12 +1840,14 @@ bool tsdb_find_all_series_ids_for_measurement(timeseries_db_t* db, uint32_t meas
     return false;
   }
   tsdb_meas_ids_walk_t w = {.measurement_id = measurement_id, .out = out_series_list};
-  if (tsdb_meta_walk(db, TIMESERIES_KEYTYPE_FIELDLISTINDEX, tsdb_visit_meas_series_ids, &w) ==
-      TSDB_META_WALK_NO_PAGES) {
+  tsdb_meta_walk_result_t r = tsdb_meta_walk(db, TIMESERIES_KEYTYPE_FIELDLISTINDEX, tsdb_visit_meas_series_ids, &w);
+  if (r == TSDB_META_WALK_NO_PAGES) {
     ESP_LOGD(TAG, "No active metadata pages => no series to find.");
     return false;
   }
-  return !w.oom;
+  // A list that may lack series is a failure: whoever deletes the measurement
+  // by it would leave the others behind, stored but out of reach.
+  return r == TSDB_META_WALK_DONE;
 }
 
 // =============================================================================
@@ -2147,6 +1972,54 @@ tsdb_series_type_status_t tsdb_lookup_series_type_status(timeseries_db_t* db, co
   return status;
 }
 
+typedef struct {
+  const timeseries_series_id_t* ids;
+  uint8_t* types;
+  uint32_t* slots;  // hash table of index + 1
+  size_t mask, left;
+} types_walk_t;
+
+static size_t types_hash(const unsigned char id[16]) {
+  uint32_t h;
+  memcpy(&h, id, sizeof(h));  // of an MD5
+  return h;
+}
+
+static bool visit_series_type(timeseries_entity_iterator_t* it, const timeseries_entry_header_t* hdr, void* ctx) {
+  types_walk_t* w = ctx;
+  if (hdr->key_len != 16 || hdr->value_len != 1) return true;
+  unsigned char id[16];
+  uint8_t type;
+  if (!timeseries_entity_iterator_read_data(it, hdr, id, &type)) return true;  // the walk is incomplete
+  if (type > TIMESERIES_FIELD_TYPE_STRING) return true;  // cut short: see scan_series_type()
+  for (size_t at = types_hash(id) & w->mask; w->slots[at]; at = (at + 1) & w->mask) {
+    const size_t i = w->slots[at] - 1;
+    if (w->types[i] != TSDB_NO_SERIES_TYPE || memcmp(w->ids[i].bytes, id, 16) != 0) continue;  // the first one counts
+    w->types[i] = type;
+    w->left--;
+  }
+  return w->left > 0;
+}
+
+bool tsdb_lookup_series_types(timeseries_db_t* db, const timeseries_series_id_t* ids, size_t count, uint8_t* types) {
+  if (!db || (count && (!ids || !types))) return false;
+  memset(types, TSDB_NO_SERIES_TYPE, count);
+  if (!count) return true;
+  size_t slots = 8;
+  while (slots < count * 2) slots *= 2;
+  types_walk_t w = {.ids = ids, .types = types, .slots = calloc(slots, sizeof(uint32_t)), .mask = slots - 1,
+                    .left = count};
+  if (!w.slots) return false;
+  for (size_t i = 0; i < count; i++) {
+    size_t at = types_hash(ids[i].bytes) & w.mask;
+    while (w.slots[at]) at = (at + 1) & w.mask;
+    w.slots[at] = (uint32_t)i + 1;
+  }
+  const tsdb_meta_walk_result_t r = tsdb_meta_walk(db, TIMESERIES_KEYTYPE_FIELDINDEX, visit_series_type, &w);
+  free(w.slots);
+  return r == TSDB_META_WALK_DONE || r == TSDB_META_WALK_STOPPED;
+}
+
 /**
  * @brief Clear the type cache (called when metadata changes)
  */
@@ -2173,14 +2046,15 @@ bool tsdb_remove_measurement_from_metadata(timeseries_db_t* db, const char* meas
 
   // 1) Find measurement_id
   uint32_t measurement_id = 0;
-  if (!tsdb_find_measurement_id(db, measurement_name, &measurement_id)) {
+  const tsdb_lookup_t found = tsdb_lookup_measurement_id(db, measurement_name, &measurement_id);
+  if (found != TSDB_LOOKUP_FOUND) {
     ESP_LOGW(TAG, "Measurement '%s' not found in metadata", measurement_name);
-    return true;  // nothing to remove is not an error
+    return found == TSDB_LOOKUP_ABSENT;  // nothing to remove is not an error
   }
 
   // Build prefix string for TAGINDEX/FIELDLISTINDEX matching: "<meas_id>:"
   char meas_prefix[16];
-  int plen = snprintf(meas_prefix, sizeof(meas_prefix), "%" PRIu32 ":", measurement_id);
+  int plen = index_key(meas_prefix, sizeof(meas_prefix), measurement_id, NULL, NULL);
   if (plen < 0 || (size_t)plen >= sizeof(meas_prefix)) {
     return false;
   }
@@ -2197,13 +2071,19 @@ bool tsdb_remove_measurement_from_metadata(timeseries_db_t* db, const char* meas
     return true;
   }
 
-  // 3) Scan each page and soft-delete matching entries
-  for (size_t p = 0; p < meta_count; p++) {
+  // 3) Scan each page and soft-delete matching entries: first what is stored
+  // under the ID. The name goes last, and only if all the rest is gone, or a
+  // repeated delete would not find the ID any more.
+  bool complete = true;
+  for (size_t step = 0; complete && step < 2 * meta_count; step++) {
+    const size_t p = step % meta_count;
+    const bool names = step >= meta_count;
     uint32_t page_offset = meta_offsets[p];
     uint32_t page_size = TIMESERIES_METADATA_PAGE_SIZE;
 
     timeseries_entity_iterator_t ent_iter;
     if (!timeseries_entity_iterator_init(db, page_offset, page_size, &ent_iter)) {
+      complete = false;
       continue;
     }
 
@@ -2215,12 +2095,14 @@ bool tsdb_remove_measurement_from_metadata(timeseries_db_t* db, const char* meas
 
       bool should_delete = false;
 
-      if (e_hdr.key_type == TIMESERIES_KEYTYPE_MEASUREMENT) {
+      if (names != (e_hdr.key_type == TIMESERIES_KEYTYPE_MEASUREMENT)) continue;
+      if (names) {
         // Read the key and check if it matches measurement_name
         if (e_hdr.value_len == sizeof(uint32_t) && e_hdr.key_len > 0 && e_hdr.key_len < 256) {
           char *name_buf = (char *)malloc(256);
           if (!name_buf) {
             ESP_LOGE(TAG, "OOM allocating name_buf in tsdb_remove_measurement_from_metadata");
+            complete = false;
             continue;
           }
           memset(name_buf, 0, 256);
@@ -2230,6 +2112,8 @@ bool tsdb_remove_measurement_from_metadata(timeseries_db_t* db, const char* meas
             if (strcmp(name_buf, measurement_name) == 0) {
               should_delete = true;
             }
+          } else {
+            complete = false;
           }
           free(name_buf);
         }
@@ -2249,89 +2133,21 @@ bool tsdb_remove_measurement_from_metadata(timeseries_db_t* db, const char* meas
             if (strncmp(key_buf, meas_prefix, (size_t)plen) == 0) {
               should_delete = true;
             }
+          } else {
+            complete = false;
           }
           free(dummy_val);
         }
       }
 
-      if (should_delete) {
-        tsdb_soft_delete_entry(db, page_offset, ent_iter.current_entry_offset);
-      }
+      if (should_delete && !tsdb_soft_delete_entry(db, page_offset, ent_iter.current_entry_offset)) complete = false;
     }
 
+    if (ent_iter.read_error) complete = false;
     timeseries_entity_iterator_deinit(&ent_iter);
   }
 
-  return true;
-}
-
-bool tsdb_soft_delete_fieldlistindex_entry(timeseries_db_t* db, uint32_t measurement_id, const char* field_name) {
-  if (!db || !field_name) {
-    return false;
-  }
-
-  // Build the exact key: "<meas_id>:<field_name>"
-  char target_key[128];
-  int n = snprintf(target_key, sizeof(target_key), "%" PRIu32 ":%s", measurement_id, field_name);
-  if (n < 0 || (size_t)n >= sizeof(target_key)) {
-    return false;
-  }
-
-  TSDB_META_PAGES(meta_list);
-  const uint32_t* meta_offsets = NULL;
-  size_t meta_count = 0;
-  // No metadata pages => nothing to delete; a failed lookup is not success.
-  if (!tsdb_find_metadata_pages(db, &meta_list, &meta_offsets, &meta_count)) {
-    return false;
-  }
-  if (meta_count == 0) {
-    return true;
-  }
-
-  bool deleted_any = false;
-
-  for (size_t p = 0; p < meta_count; p++) {
-    uint32_t page_offset = meta_offsets[p];
-    uint32_t page_size = TIMESERIES_METADATA_PAGE_SIZE;
-
-    timeseries_entity_iterator_t ent_iter;
-    if (!timeseries_entity_iterator_init(db, page_offset, page_size, &ent_iter)) {
-      continue;
-    }
-
-    timeseries_entry_header_t e_hdr;
-    while (timeseries_entity_iterator_next(&ent_iter, &e_hdr)) {
-      if (e_hdr.key_type != TIMESERIES_KEYTYPE_FIELDLISTINDEX ||
-          e_hdr.delete_marker != TIMESERIES_DELETE_MARKER_VALID) {
-        continue;
-      }
-      if (e_hdr.key_len == 0 || e_hdr.key_len >= 128) {
-        continue;
-      }
-
-      char key_buf[128];
-      memset(key_buf, 0, sizeof(key_buf));
-      unsigned char* dummy_val = NULL;
-      if (e_hdr.value_len > 0) {
-        dummy_val = malloc(e_hdr.value_len);
-      }
-      bool read_ok = timeseries_entity_iterator_read_data(&ent_iter, &e_hdr, key_buf, dummy_val);
-      free(dummy_val);
-      if (!read_ok) {
-        continue;
-      }
-      key_buf[e_hdr.key_len] = '\0';
-
-      if (strcmp(key_buf, target_key) == 0) {
-        tsdb_soft_delete_entry(db, page_offset, ent_iter.current_entry_offset);
-        deleted_any = true;
-      }
-    }
-
-    timeseries_entity_iterator_deinit(&ent_iter);
-  }
-
-  return deleted_any;
+  return complete;
 }
 
 typedef struct {
@@ -2408,16 +2224,17 @@ bool timeseries_metadata_get_tags_for_measurement(timeseries_db_t* db, uint32_t 
   *out_num_tags = 0;
 
   char meas_prefix[16];
-  int plen = snprintf(meas_prefix, sizeof(meas_prefix), "%" PRIu32 ":", measurement_id);
+  int plen = index_key(meas_prefix, sizeof(meas_prefix), measurement_id, NULL, NULL);
   if (plen < 0 || (size_t)plen >= sizeof(meas_prefix)) {
     return false;
   }
 
   tsdb_tags_walk_t w = {.meas_prefix = meas_prefix, .plen = (size_t)plen};
-  if (tsdb_meta_walk(db, TIMESERIES_KEYTYPE_TAGINDEX, tsdb_visit_tag_pairs, &w) == TSDB_META_WALK_NO_PAGES) {
+  tsdb_meta_walk_result_t r = tsdb_meta_walk(db, TIMESERIES_KEYTYPE_TAGINDEX, tsdb_visit_tag_pairs, &w);
+  if (r == TSDB_META_WALK_NO_PAGES) {
     return false;
   }
-  if (w.oom) {
+  if (r != TSDB_META_WALK_DONE) {
     /* A partial list would silently drop tags, so report the failure. */
     for (size_t i = 0; i < w.count; i++) {
       free(w.tags[i].key);
@@ -2482,7 +2299,7 @@ bool tsdb_collect_query_series(timeseries_db_t* db, uint32_t measurement_id, con
 
   // Field list keys are "<meas_id>:<field>", tag index keys "<meas_id>:<key>:<value>".
   char prefix[16];
-  int plen = snprintf(prefix, sizeof(prefix), "%" PRIu32 ":", measurement_id);
+  int plen = index_key(prefix, sizeof(prefix), measurement_id, NULL, NULL);
   if (plen < 0 || (size_t)plen >= sizeof(prefix)) {
     return false;
   }
@@ -2503,7 +2320,7 @@ bool tsdb_collect_query_series(timeseries_db_t* db, uint32_t measurement_id, con
   for (size_t t = 0; t < num_tags; t++) {
     if (!tag_keys[t] || !tag_values[t]) continue;
     char kb[128];
-    int n = snprintf(kb, sizeof(kb), "%" PRIu32 ":%s:%s", measurement_id, tag_keys[t], tag_values[t]);
+    int n = index_key(kb, sizeof(kb), measurement_id, tag_keys[t], tag_values[t]);
     if (n < 0 || (size_t)n >= sizeof(kb)) continue;
     tag_want[t] = strdup(kb);
     if (!tag_want[t]) {
@@ -2523,7 +2340,8 @@ bool tsdb_collect_query_series(timeseries_db_t* db, uint32_t measurement_id, con
   for (size_t p = 0; p < meta_count && ok; p++) {
     timeseries_entity_iterator_t ent_iter;
     if (!tsdb_meta_scan_open(db, meta_offsets[p], TIMESERIES_METADATA_PAGE_SIZE, &ent_iter)) {
-      continue;
+      ok = false;
+      break;
     }
     timeseries_entry_header_t e_hdr;
     while (ok && timeseries_entity_iterator_next(&ent_iter, &e_hdr)) {
@@ -2537,7 +2355,7 @@ bool tsdb_collect_query_series(timeseries_db_t* db, uint32_t measurement_id, con
       }
       char key[128];
       if (!timeseries_entity_iterator_read_data(&ent_iter, &e_hdr, key, NULL)) {
-        continue;
+        break;  // read_error is set
       }
       key[e_hdr.key_len] = '\0';
       if (memcmp(key, prefix, (size_t)plen) != 0) {
@@ -2600,7 +2418,7 @@ bool tsdb_collect_query_series(timeseries_db_t* db, uint32_t measurement_id, con
         val_cap = e_hdr.value_len;
       }
       if (!timeseries_entity_iterator_read_data(&ent_iter, &e_hdr, NULL, val)) {
-        continue;
+        break;
       }
       size_t n_ids = e_hdr.value_len / 16;
       if (is_field) {
@@ -2613,10 +2431,12 @@ bool tsdb_collect_query_series(timeseries_db_t* db, uint32_t measurement_id, con
         }
       }
     }
+    // As with a failed page lookup: not an answer with fewer series.
+    if (ent_iter.read_error) ok = false;
     timeseries_entity_iterator_deinit(&ent_iter);
   }
   if (!ok) {
-    ESP_LOGE(TAG, "OOM collecting query series for measurement %" PRIu32, measurement_id);
+    ESP_LOGE(TAG, "Failed to collect the series of measurement %" PRIu32, measurement_id);
   }
 
 out:

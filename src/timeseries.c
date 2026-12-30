@@ -1,6 +1,8 @@
 #include "timeseries_epoch.h"
 #include "timeseries.h"
 #include "timeseries_revision.h"
+#include "timeseries_record_order.h"
+#include "timeseries_series_lookup.h"
 #include "timeseries_repair.h"
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -82,6 +84,31 @@ static void tsdb_operation_end(tsdb_operation_t *op) {
     tsdb_operation_t operation __attribute__((cleanup(tsdb_operation_end))) = tsdb_operation_begin(); \
     if (!operation.held) return failure
 
+// Whoever compacts, deletes or clears owns the maintenance slot for its whole
+// run. A level compaction reads its source records before it writes them to
+// the next level without holding flash_write_mutex; a delete in between would
+// be undone by the compaction's output (TSDB_REVIEW R1). Waits up to 60 s.
+static bool claim_maintenance_slot(void) {
+  tsdb_epoch_idle(&s_tsdb, true);  // waits holding no page offsets
+  atomic_fetch_add(&s_tsdb.maintenance_waiters, 1);
+  bool claimed = false;
+  for (int timeout_ms = 60000;; timeout_ms -= 10) {
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&s_tsdb.compaction_in_progress, &expected, true)) {
+      claimed = true;
+      break;
+    }
+    if (timeout_ms <= 0) {
+      ESP_LOGW(TAG, "Timed out waiting for running maintenance");
+      break;
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  atomic_fetch_sub(&s_tsdb.maintenance_waiters, 1);
+  tsdb_epoch_idle(&s_tsdb, false);
+  return claimed;
+}
+
 // clear_all waits this long for operations that may still read a page.
 #define TSDB_CLEAR_READER_WAIT_MS 60000
 
@@ -102,6 +129,13 @@ void timeseries_set_log_hook(timeseries_log_hook_t hook) {
 static _Atomic uint32_t s_compaction_consecutive_failures = 0;
 #define COMPACTION_MAX_CONSECUTIVE_FAILURES 3
 
+static uint64_t tsdb_written_so_far(timeseries_db_t *db) {
+    if (db->flash_write_mutex) tsdb_write_lock(db);
+    const uint64_t revision = db->write_revision;
+    if (db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
+    return revision;
+}
+
 static void tsdb_compaction_oneshot_task(void *param) {
     timeseries_db_t *db = (timeseries_db_t *)param;
 
@@ -116,18 +150,22 @@ static void tsdb_compaction_oneshot_task(void *param) {
 
     for (;;) {
         ESP_LOGI(TAG, "Compaction task started");
-        uint32_t l0_before = atomic_load(&db->l0_page_count);
         int slot = tsdb_epoch_enter(db);
+        tsdb_restore_time_order_held(db);
         // Clear the oldest data first when space is low (db->space): a
         // compaction writes its outputs before it frees its sources.
         (void)tsdb_clear_space_held(db);
+        const uint64_t written_before = tsdb_written_so_far(db);
+        const uint32_t l0_before = atomic_load(&db->l0_page_count);
         bool success = timeseries_compact_all_levels(db);
         tsdb_usable_free(db);
         tsdb_epoch_exit(db, slot);
         atomic_fetch_add(&db->compaction_generation, 1);
         ESP_LOGI(TAG, "Compaction task finished");
 
-        if (!success) {
+        if (!success && db->gave_way) {
+            ESP_LOGI(TAG, "Compaction broken off: an insert needs the space");
+        } else if (!success) {
             uint32_t failures = atomic_fetch_add(&s_compaction_consecutive_failures, 1) + 1;
             if (failures >= COMPACTION_MAX_CONSECUTIVE_FAILURES) {
                 ESP_LOGW(TAG, "Compaction failed %" PRIu32 " consecutive times, backing off", failures);
@@ -138,10 +176,13 @@ static void tsdb_compaction_oneshot_task(void *param) {
         }
 
         // Re-check L0 count — inserts during compaction may have accumulated
-        // new pages. A run that reduced none (no room: timeseries_compaction.c)
-        // is not repeated; the next insert that needs space launches one.
+        // new pages, and nobody else compacts them if no further insert comes.
+        // A run that reduced none (no room: timeseries_compaction.c) while
+        // nothing was written is not repeated; the next insert launches one.
         uint32_t l0_count = atomic_load(&db->l0_page_count);
-        if (!atomic_load(&db->initialized) || l0_count < MIN_PAGES_FOR_COMPACTION || l0_count >= l0_before) {
+        if (!atomic_load(&db->initialized) || atomic_load(&db->maintenance_waiters) ||
+            l0_count < MIN_PAGES_FOR_COMPACTION ||
+            (l0_count >= l0_before && tsdb_written_so_far(db) == written_before)) {
             break;
         }
         ESP_LOGI(TAG, "Re-running compaction: %" PRIu32 " L0 pages accumulated", l0_count);
@@ -288,7 +329,9 @@ static tsdb_init_outcome_t init_locked(void) {
     goto init_fail;
   }
   s_tsdb.next_measurement_id = max_id + 1;
+  atomic_store(&s_tsdb.records_deleted, true);  // not known
   ESP_LOGI(TAG, "Restored next_measurement_id to %" PRIu32, s_tsdb.next_measurement_id);
+  tsdb_release_empty_metadata_pages(&s_tsdb);
 
   // Initialize series ID cache
   if (!tsdb_cache_init(&s_tsdb)) {
@@ -345,9 +388,11 @@ static tsdb_init_outcome_t init_locked(void) {
     goto init_fail;
   }
 
-  atomic_store(&s_tsdb.reserve_exempt_task, (TaskHandle_t)NULL);
+  atomic_store(&s_tsdb.maintenance_exempt, (TaskHandle_t)NULL);
+  atomic_store(&s_tsdb.clearing_exempt, (TaskHandle_t)NULL);
   tsdb_usable_free(&s_tsdb);  // as of the loaded page cache
 
+  s_tsdb.opened_at_us = esp_timer_get_time();
   atomic_store(&s_tsdb.initialized, true);
   atomic_store(&s_operations, 0);
 
@@ -542,6 +587,7 @@ static bool insert_ordered(const timeseries_insert_data_t *data, const tsdb_poin
 
 bool timeseries_insert(const timeseries_insert_data_t* data) {
   TSDB_OPERATION_GUARD(false);
+  tsdb_insert_begin(&s_tsdb, operation.slot);
   if (!data) {
     ESP_LOGE(TAG, "timeseries_insert data is NULL.");
     return false;
@@ -581,7 +627,7 @@ bool timeseries_insert(const timeseries_insert_data_t* data) {
 }
 
 static bool insert_ordered_once(const timeseries_insert_data_t *data, const tsdb_point_order_t *order,
-                                size_t *resume, bool *any_field_failed);
+                                size_t *resume, bool *any_field_failed, bool *no_room);
 
 // The measurement id, series ids and types used below come partly from caches
 // read without flash_write_mutex. A delete that completes in between removes
@@ -591,49 +637,182 @@ static bool insert_ordered_once(const timeseries_insert_data_t *data, const tsdb
 // Fields handled before the restart point are written again only if the
 // delete removed them (their series has no type metadata any more); the hot
 // path (no race) does no extra work and no allocation.
+//
+// The same restart follows when a new measurement or series could not be
+// registered for lack of space, after making room for a metadata page.
 static bool insert_ordered(const timeseries_insert_data_t *data, const tsdb_point_order_t *order) {
   size_t resume = 0;  // fields [0, resume) were handled by an earlier attempt
   bool any_field_failed = false;
   for (int attempt = 0; attempt < 4; attempt++) {
-    if (insert_ordered_once(data, order, &resume, &any_field_failed)) return !any_field_failed;
+    bool no_room = false;
+    if (insert_ordered_once(data, order, &resume, &any_field_failed, &no_room)) return !any_field_failed;
     if (resume == SIZE_MAX) return false;  // failed, not stale
+    if (no_room) {
+      ESP_LOGW(TAG, "No space to register a series of '%s'; making room", data->measurement_name);
+      if (!tsdb_make_room(&s_tsdb, false)) return false;
+      attempt--;  // making room is not a race with a delete
+    }
   }
   ESP_LOGW(TAG, "Insert into '%s' kept racing deletes; giving up", data->measurement_name);
   return false;
 }
 
+#define SERIES_KEY_SIZE 256
+
+// "measurement:tag:value:tag:value", what the cache keys of all fields begin
+// with. Returns its length, or SIZE_MAX if it is too long. `key` may be NULL.
+static size_t series_key_prefix(const timeseries_insert_data_t *data, char *key) {
+  size_t length = 0;
+  for (size_t i = 0; i < 1 + 2 * data->num_tags; i++) {
+    const char *part = !i ? data->measurement_name : i % 2 ? data->tag_keys[i / 2] : data->tag_values[i / 2 - 1];
+    const size_t n = strlen(part), colon = i > 0;
+    if (length + colon + n >= SERIES_KEY_SIZE) {
+      ESP_LOGE(TAG, "The names of a series of '%s' are too long", data->measurement_name);
+      return SIZE_MAX;
+    }
+    if (key && colon) key[length] = ':';
+    if (key) memcpy(key + length + colon, part, n);
+    length += colon + n;
+  }
+  return length;
+}
+
+// HANDLED: an earlier attempt stored its points. STALE: a delete came in
+// between. NO_ROOM: for the metadata of a new series.
+typedef enum { SERIES_READY, SERIES_HANDLED, SERIES_STALE, SERIES_NO_ROOM, SERIES_FAILED } field_series_t;
+
+// The stack: an insert that registers a series or makes room goes deep, and may be
+// called deep in a script. So the key is only there while one of these runs.
+#define NOT_INLINE __attribute__((noinline))
+
+// The cache key of the series for field i. Returns its length, or 0 if it is too long.
+static size_t series_key(const timeseries_insert_data_t *data, size_t i, char key[SERIES_KEY_SIZE]) {
+  const size_t prefix_len = series_key_prefix(data, key), fn_len = strlen(data->field_names[i]);
+  const size_t key_len = prefix_len + 1 + fn_len; // "prefix:field"
+  if (prefix_len == SIZE_MAX || key_len >= SERIES_KEY_SIZE) {
+    ESP_LOGE(TAG, "Cache key buffer overflow for field '%s'", data->field_names[i]);
+    return 0;
+  }
+  key[prefix_len] = ':';
+  memcpy(key + prefix_len + 1, data->field_names[i], fn_len + 1);
+  return key_len;
+}
+
+// Its ID, from the cache or computed. False if the names are too long.
+static NOT_INLINE bool series_id_for_field(const timeseries_insert_data_t *data, size_t i, unsigned char series_id[16],
+                                           bool *cached) {
+  char key[SERIES_KEY_SIZE];
+  const size_t key_len = series_key(data, i, key);
+  if (!key_len) return false;
+  *cached = tsdb_cache_lookup_series_id(&s_tsdb, key, series_id);
+  if (!*cached)
+    mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_MD5), (const unsigned char*)key, key_len, series_id);
+  ESP_LOGD(TAG, "Cache %s for field '%s'", *cached ? "HIT" : "MISS", data->field_names[i]);
+  return true;
+}
+
+static NOT_INLINE void cache_series_id(const timeseries_insert_data_t *data, size_t i,
+                                       const unsigned char series_id[16]) {
+  char key[SERIES_KEY_SIZE];
+  if (series_key(data, i, key)) tsdb_cache_insert_series_id(&s_tsdb, key, series_id);
+}
+
+// The ID of the series for field i, which is registered if it is new.
+static NOT_INLINE field_series_t find_or_register_series(const timeseries_insert_data_t *data, size_t i,
+                                                         uint32_t measurement_id, uint32_t schema_gen, bool handled,
+                                                         unsigned char series_id[16]) {
+  bool found_in_cache = false;
+  if (!series_id_for_field(data, i, series_id, &found_in_cache)) return SERIES_FAILED;
+
+  if (handled) {
+    // Handled by an earlier attempt. Still described by metadata means the
+    // delete that restarted this insert did not remove it.
+    timeseries_field_type_e kept;
+    const tsdb_series_type_status_t status = tsdb_lookup_series_type_status(&s_tsdb, series_id, &kept);
+    if (status == TSDB_SERIES_TYPE_FOUND) return SERIES_HANDLED;
+    if (status == TSDB_SERIES_TYPE_UNKNOWN) return SERIES_FAILED;
+    found_in_cache = false;
+  }
+
+  // Only do metadata operations if not found in cache
+  if (!found_in_cache) {
+    // Protect metadata flash writes from concurrent compaction
+    if (s_tsdb.flash_write_mutex) {
+      tsdb_write_lock(&s_tsdb);
+    }
+    // measurement_id was resolved before; a delete since then removed it.
+    if (atomic_load(&s_tsdb.schema_gen) != schema_gen) {
+      if (s_tsdb.flash_write_mutex) xSemaphoreGive(s_tsdb.flash_write_mutex);
+      return SERIES_STALE;
+    }
+
+    // A series that is new in this order of its tags may be stored under
+    // another one: then its points go there. So they do if the other one has
+    // values of their type and the series of this order has not. (One type
+    // for the same tags: points of another are refused below.)
+    const timeseries_field_value_t* first_val = &data->field_values[i * data->num_points + 0];
+    const uint32_t no_room_field = atomic_load(&s_tsdb.no_room_count);
+    timeseries_field_type_e stored_type;
+    const tsdb_series_type_status_t known = tsdb_lookup_series_type_status(&s_tsdb, series_id, &stored_type);
+    tsdb_lookup_t other = TSDB_LOOKUP_ABSENT;
+    if (known == TSDB_SERIES_TYPE_ABSENT || (known == TSDB_SERIES_TYPE_FOUND && stored_type != first_val->type)) {
+      unsigned char other_id[16];
+      bool same_type;
+      other = tsdb_lookup_series_in_any_order(&s_tsdb, measurement_id, data, i, first_val->type, other_id,
+                                              &same_type);
+      if (other == TSDB_LOOKUP_FOUND && known == TSDB_SERIES_TYPE_FOUND && !same_type) other = TSDB_LOOKUP_ABSENT;
+      if (other == TSDB_LOOKUP_FOUND) memcpy(series_id, other_id, sizeof(other_id));
+    }
+    if (known == TSDB_SERIES_TYPE_UNKNOWN || other == TSDB_LOOKUP_FAILED) {
+      ESP_LOGE(TAG, "Could not look up the series of field '%s'", data->field_names[i]);
+      if (s_tsdb.flash_write_mutex) xSemaphoreGive(s_tsdb.flash_write_mutex);
+      return SERIES_FAILED;
+    }
+
+    // Ensure that the metadata names the tags, the field and the type (that
+    // of the first value) of the series, in this order. A registration can
+    // break off anywhere. With tags only, nobody sees the series. In the list
+    // of its field without a type, it makes earlier firmware (up to 1.4.3)
+    // answer nothing for the whole field: these two are written one right
+    // after the other. The type goes last: a series that has one is taken for
+    // registered above, and one that is not registered to the end must not
+    // keep its points from the series of another order.
+    if (other == TSDB_LOOKUP_ABSENT &&
+        (!tsdb_index_keys_fit(measurement_id, data->tag_keys, data->tag_values, data->num_tags,
+                              data->field_names[i]) ||
+         !tsdb_index_tags_for_series(&s_tsdb, measurement_id, data->tag_keys, data->tag_values, data->num_tags,
+                                     series_id) ||
+         !tsdb_index_field_for_series(&s_tsdb, measurement_id, data->field_names[i], series_id) ||
+         !tsdb_ensure_series_type_in_metadata(&s_tsdb, series_id, first_val->type))) {
+      ESP_LOGE(TAG, "Failed to register the series of field '%s'", data->field_names[i]);
+      const bool no_room = atomic_load(&s_tsdb.no_room_count) != no_room_field;
+      if (s_tsdb.flash_write_mutex) xSemaphoreGive(s_tsdb.flash_write_mutex);
+      return no_room ? SERIES_NO_ROOM : SERIES_FAILED;
+    }
+
+    // Successfully indexed - add to cache while still holding
+    // flash_write_mutex so a concurrent delete/clear_all cannot wipe
+    // metadata and series_cache before we insert and get re-poisoned.
+    cache_series_id(data, i, series_id);
+
+    if (s_tsdb.flash_write_mutex) {
+      xSemaphoreGive(s_tsdb.flash_write_mutex);
+    }
+  }
+  return SERIES_READY;
+}
+
 // Returns true when the insert ran to the end (per-field failures are
 // reported through *any_field_failed). Returns false with *resume set to the
-// field to restart from after a racing delete, or to SIZE_MAX on failure.
+// field to restart from after a racing delete or, with *no_room, for lack of
+// space in the metadata; or to SIZE_MAX on failure.
 static bool insert_ordered_once(const timeseries_insert_data_t *data, const tsdb_point_order_t *order,
-                                size_t *resume, bool *any_field_failed_out) {
+                                size_t *resume, bool *any_field_failed_out, bool *no_room) {
   const size_t handled = *resume;
   *resume = SIZE_MAX;
+  const uint32_t no_room_before = atomic_load(&s_tsdb.no_room_count);
   const uint32_t schema_gen = atomic_load(&s_tsdb.schema_gen);
-  // Pre-compute the common prefix (measurement + tags) using memcpy.
-  char prefix_buffer[256];
-  size_t meas_len = strlen(data->measurement_name);
-  if (meas_len >= sizeof(prefix_buffer)) {
-    ESP_LOGE(TAG, "Measurement name too long for prefix buffer");
-    return false;
-  }
-  memcpy(prefix_buffer, data->measurement_name, meas_len);
-  size_t prefix_len = meas_len;
-  for (size_t t = 0; t < data->num_tags; t++) {
-    size_t tk_len = strlen(data->tag_keys[t]);
-    size_t tv_len = strlen(data->tag_values[t]);
-    size_t need = 1 + tk_len + 1 + tv_len; // ":key:val"
-    if (prefix_len + need >= sizeof(prefix_buffer)) {
-      ESP_LOGE(TAG, "Prefix buffer overflow");
-      return false;
-    }
-    prefix_buffer[prefix_len++] = ':';
-    memcpy(prefix_buffer + prefix_len, data->tag_keys[t], tk_len);
-    prefix_len += tk_len;
-    prefix_buffer[prefix_len++] = ':';
-    memcpy(prefix_buffer + prefix_len, data->tag_values[t], tv_len);
-    prefix_len += tv_len;
-  }
+  if (series_key_prefix(data, NULL) == SIZE_MAX) return false;
 
   uint64_t start_time = esp_timer_get_time();
 
@@ -652,8 +831,21 @@ static bool insert_ordered_once(const timeseries_insert_data_t *data, const tsdb
 
   meas_cached = tsdb_meas_cache_lookup(&s_tsdb, data->measurement_name, &measurement_id);
   if (!meas_cached) {
-    if (!tsdb_find_measurement_id(&s_tsdb, data->measurement_name, &measurement_id)) {
-      if (!tsdb_create_measurement_id(&s_tsdb, data->measurement_name, &measurement_id)) {
+    const tsdb_lookup_t found = tsdb_lookup_measurement_id(&s_tsdb, data->measurement_name, &measurement_id);
+    if (found != TSDB_LOOKUP_FOUND) {
+      // Only a name that is certainly new gets an ID: with a second one, what
+      // is stored under the first would no longer be found.
+      if (found == TSDB_LOOKUP_ABSENT &&
+          !tsdb_index_keys_fit(s_tsdb.next_measurement_id, data->tag_keys, data->tag_values, data->num_tags,
+                               data->field_names[0])) {
+        ESP_LOGE(TAG, "A tag or field of '%s' is too long for the index", data->measurement_name);
+        if (s_tsdb.flash_write_mutex) xSemaphoreGive(s_tsdb.flash_write_mutex);
+        return false;
+      }
+      if (found == TSDB_LOOKUP_FAILED ||
+          !tsdb_create_measurement_id(&s_tsdb, data->measurement_name, &measurement_id)) {
+        *no_room = found == TSDB_LOOKUP_ABSENT && atomic_load(&s_tsdb.no_room_count) != no_room_before;
+        if (*no_room) *resume = handled;
         if (s_tsdb.flash_write_mutex) {
           xSemaphoreGive(s_tsdb.flash_write_mutex);
         }
@@ -676,89 +868,16 @@ static bool insert_ordered_once(const timeseries_insert_data_t *data, const tsdb
   // For each field i => build the series_id => store all points in one shot
   bool any_field_failed = *any_field_failed_out;
   for (size_t i = 0; i < data->num_fields; i++) {
-    // Build the cache key string using memcpy
-    char cache_key[256];
-    size_t fn_len = strlen(data->field_names[i]);
-    size_t key_len = prefix_len + 1 + fn_len; // "prefix:field"
-    if (key_len >= sizeof(cache_key)) {
-      ESP_LOGE(TAG, "Cache key buffer overflow for field '%s'", data->field_names[i]);
-      return false;
-    }
-    memcpy(cache_key, prefix_buffer, prefix_len);
-    cache_key[prefix_len] = ':';
-    memcpy(cache_key + prefix_len + 1, data->field_names[i], fn_len);
-    cache_key[key_len] = '\0';
-
     unsigned char series_id[16];
-    bool found_in_cache = false;
-
-    // Try to get series_id from cache first
-    if (tsdb_cache_lookup_series_id(&s_tsdb, cache_key, series_id)) {
-      found_in_cache = true;
-      ESP_LOGD(TAG, "Cache HIT for field '%s' - skipping metadata operations", data->field_names[i]);
-    } else {
-      // Cache miss - compute MD5
-      mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_MD5), (const unsigned char*)cache_key, key_len, series_id);
-      ESP_LOGD(TAG, "Cache MISS for field '%s' - performing metadata operations", data->field_names[i]);
-    }
-
-    if (i < handled) {
-      // Handled by an earlier attempt. Still described by metadata means the
-      // delete that restarted this insert did not remove it.
-      timeseries_field_type_e kept;
-      if (tsdb_lookup_series_type_cached(&s_tsdb, series_id, &kept)) continue;
-      found_in_cache = false;
-    }
-
-    // Only do metadata operations if not found in cache
-    if (!found_in_cache) {
-      // Protect metadata flash writes from concurrent compaction
-      if (s_tsdb.flash_write_mutex) {
-        tsdb_write_lock(&s_tsdb);
-      }
-      // measurement_id was resolved before; a delete since then removed it.
-      if (atomic_load(&s_tsdb.schema_gen) != schema_gen) {
-        if (s_tsdb.flash_write_mutex) xSemaphoreGive(s_tsdb.flash_write_mutex);
+    switch (find_or_register_series(data, i, measurement_id, schema_gen, i < handled, series_id)) {
+      case SERIES_READY: break;
+      case SERIES_HANDLED: continue;
+      case SERIES_NO_ROOM: *no_room = true;  // fall through
+      case SERIES_STALE:
         *resume = i;
         *any_field_failed_out = any_field_failed;
         return false;
-      }
-
-      // Ensure the field name to series_id mapping is in metadata
-      if (!tsdb_index_field_for_series(&s_tsdb, measurement_id, data->field_names[i], series_id)) {
-        ESP_LOGE(TAG, "Failed to index field '%s'", data->field_names[i]);
-        if (s_tsdb.flash_write_mutex) {
-          xSemaphoreGive(s_tsdb.flash_write_mutex);
-        }
-        return false;
-      }
-
-      // Ensure field type in metadata
-      const timeseries_field_value_t* first_val = &data->field_values[i * data->num_points + 0];
-      if (!tsdb_ensure_series_type_in_metadata(&s_tsdb, series_id, first_val->type)) {
-        if (s_tsdb.flash_write_mutex) {
-          xSemaphoreGive(s_tsdb.flash_write_mutex);
-        }
-        return false;
-      }
-
-      // Index tags
-      if (!tsdb_index_tags_for_series(&s_tsdb, measurement_id, data->tag_keys, data->tag_values, data->num_tags,
-                                      series_id)) {
-        if (s_tsdb.flash_write_mutex) {
-          xSemaphoreGive(s_tsdb.flash_write_mutex);
-        }
-        return false;
-      }
-
-      // Successfully indexed - add to cache while still holding
-      // flash_write_mutex so a concurrent delete/clear_all cannot wipe
-      // metadata and series_cache before we insert and get re-poisoned.
-      tsdb_cache_insert_series_id(&s_tsdb, cache_key, series_id);
-
-      if (s_tsdb.flash_write_mutex) {
-        xSemaphoreGive(s_tsdb.flash_write_mutex);
-      }
+      default: return false;
     }
 
     // Gather the array of values for this field
@@ -777,7 +896,14 @@ static bool insert_ordered_once(const timeseries_insert_data_t *data, const tsdb
     // writes from the caller, and the cache-miss path above already hard-fails
     // a type conflict.
     timeseries_field_type_e expected_type;
-    if (tsdb_lookup_series_type_cached(&s_tsdb, series_id, &expected_type)) {
+    const tsdb_series_type_status_t type_status = tsdb_lookup_series_type_status(&s_tsdb, series_id, &expected_type);
+    if (type_status == TSDB_SERIES_TYPE_UNKNOWN) {
+      // One value of another type would make the whole field unreadable.
+      ESP_LOGE(TAG, "Could not look up the type of field '%s'; skipping it", data->field_names[i]);
+      any_field_failed = true;
+      continue;
+    }
+    if (type_status == TSDB_SERIES_TYPE_FOUND) {
       size_t mismatched = 0;
       for (size_t p = 0; p < data->num_points; p++) {
         if (field_array[p].type != expected_type) {
@@ -832,6 +958,9 @@ static bool insert_ordered_once(const timeseries_insert_data_t *data, const tsdb
     if (l0_count >= MIN_PAGES_FOR_COMPACTION) {
       ESP_LOGI(TAG, "Auto-triggering compaction: %" PRIu32 " L0 pages", l0_count);
       tsdb_launch_compaction(&s_tsdb);
+    } else if (tsdb_time_order_run_due(&s_tsdb)) {
+      ESP_LOGI(TAG, "Looking for stored records that are not in time order");
+      tsdb_launch_compaction(&s_tsdb);
     } else if (tsdb_clear_space_needed(&s_tsdb)) {
       ESP_LOGI(TAG, "Auto-triggering maintenance: %" PRIu32 " KiB usable free",
                atomic_load(&s_tsdb.usable_free) / 1024);
@@ -851,29 +980,8 @@ bool timeseries_compact(void) {
 
 bool timeseries_compact_sync(void) {
   TSDB_OPERATION_GUARD(false);
-  // Wait for any in-progress compaction to finish
-  int timeout_ms = 60000;
-  tsdb_epoch_idle(&s_tsdb, true);  // waits holding no page offsets
-  while (atomic_load(&s_tsdb.compaction_in_progress) && timeout_ms > 0) {
-    vTaskDelay(pdMS_TO_TICKS(10));
-    timeout_ms -= 10;
-  }
-  tsdb_epoch_idle(&s_tsdb, false);
-  if (timeout_ms <= 0) {
-    return false;
-  }
-  // Claim the slot and run synchronously
-  bool expected = false;
-  if (!atomic_compare_exchange_strong(&s_tsdb.compaction_in_progress, &expected, true)) {
-    // Race: someone else claimed it. Wait for them.
-    tsdb_epoch_idle(&s_tsdb, true);
-    while (atomic_load(&s_tsdb.compaction_in_progress) && timeout_ms > 0) {
-      vTaskDelay(pdMS_TO_TICKS(10));
-      timeout_ms -= 10;
-    }
-    tsdb_epoch_idle(&s_tsdb, false);
-    return timeout_ms > 0;
-  }
+  if (!claim_maintenance_slot()) return false;
+  tsdb_restore_time_order_held(&s_tsdb);
   bool ok = timeseries_compact_all_levels(&s_tsdb);
   atomic_fetch_add(&s_tsdb.compaction_generation, 1);
   atomic_store(&s_tsdb.compaction_in_progress, false);
@@ -882,26 +990,8 @@ bool timeseries_compact_sync(void) {
 
 bool timeseries_compact_force_sync(void) {
   TSDB_OPERATION_GUARD(false);
-  int timeout_ms = 60000;
-  tsdb_epoch_idle(&s_tsdb, true);  // waits holding no page offsets
-  while (atomic_load(&s_tsdb.compaction_in_progress) && timeout_ms > 0) {
-    vTaskDelay(pdMS_TO_TICKS(10));
-    timeout_ms -= 10;
-  }
-  tsdb_epoch_idle(&s_tsdb, false);
-  if (timeout_ms <= 0) {
-    return false;
-  }
-  bool expected = false;
-  if (!atomic_compare_exchange_strong(&s_tsdb.compaction_in_progress, &expected, true)) {
-    tsdb_epoch_idle(&s_tsdb, true);
-    while (atomic_load(&s_tsdb.compaction_in_progress) && timeout_ms > 0) {
-      vTaskDelay(pdMS_TO_TICKS(10));
-      timeout_ms -= 10;
-    }
-    tsdb_epoch_idle(&s_tsdb, false);
-    return timeout_ms > 0;
-  }
+  if (!claim_maintenance_slot()) return false;
+  tsdb_restore_time_order_held(&s_tsdb);
   bool ok = timeseries_compact_all_levels_force(&s_tsdb);
   atomic_fetch_add(&s_tsdb.compaction_generation, 1);
   atomic_store(&s_tsdb.compaction_in_progress, false);
@@ -1072,20 +1162,7 @@ bool timeseries_clear_all(void) {
 
   // Claim the slot before erase so compaction/expiration cannot start between
   // the wait and the flash lock. Never erase under an owner that timed out.
-  int timeout_ms = 60000;
-  tsdb_epoch_idle(&s_tsdb, true);  // waits holding no page offsets
-  for (;;) {
-    bool expected = false;
-    if (atomic_compare_exchange_strong(&s_tsdb.compaction_in_progress, &expected, true)) break;
-    if (timeout_ms <= 0) {
-      tsdb_epoch_idle(&s_tsdb, false);
-      ESP_LOGW(TAG, "Timed out waiting for compaction before clear_all");
-      return false;
-    }
-    vTaskDelay(pdMS_TO_TICKS(10));
-    timeout_ms -= 10;
-  }
-  tsdb_epoch_idle(&s_tsdb, false);
+  if (!claim_maintenance_slot()) return false;
 
   // Hold flash_write_mutex to prevent concurrent inserts during erase
   if (s_tsdb.flash_write_mutex) {
@@ -1132,6 +1209,8 @@ bool timeseries_clear_all(void) {
 
   // The erased database has no revisions to order against.
   s_tsdb.write_revision = 0;
+  s_tsdb.worn_sectors = 0;
+  atomic_store(&s_tsdb.time_order_known, true);
 
   // Clear out any cached data
   tsdb_cache_clear(&s_tsdb);      // Clear series ID cache
@@ -1309,29 +1388,6 @@ bool timeseries_get_usage_summary(tsdb_usage_summary_t* summary) {
 // Public API: Delete
 // =============================================================================
 
-// Deletes own the maintenance slot for their whole run, like expiration and
-// clear_all. A level compaction reads its source records before it writes
-// them to the next level without holding flash_write_mutex; a delete in
-// between would be undone by the compaction's output (TSDB_REVIEW R1).
-static bool claim_maintenance_slot(void) {
-  tsdb_epoch_idle(&s_tsdb, true);  // waits holding no page offsets
-  bool claimed = false;
-  for (int timeout_ms = 60000;; timeout_ms -= 10) {
-    bool expected = false;
-    if (atomic_compare_exchange_strong(&s_tsdb.compaction_in_progress, &expected, true)) {
-      claimed = true;
-      break;
-    }
-    if (timeout_ms <= 0) {
-      ESP_LOGW(TAG, "Timed out waiting for compaction before delete");
-      break;
-    }
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
-  tsdb_epoch_idle(&s_tsdb, false);
-  return claimed;
-}
-
 static bool delete_measurement_owned(const char* measurement_name);
 bool timeseries_delete_measurement(const char* measurement_name) {
   TSDB_OPERATION_GUARD(false);
@@ -1361,6 +1417,7 @@ static bool delete_measurement_owned(const char* measurement_name) {
     }
   }
   atomic_fetch_add(&s_tsdb.schema_gen, 1);
+  atomic_store(&s_tsdb.records_deleted, true);
   bool result = timeseries_delete_by_measurement(&s_tsdb, measurement_name);
   // Invalidate caches even on partial failure (some metadata entries may have
   // already been soft-deleted) and bump schema_gen under type_cache_mutex via
@@ -1393,6 +1450,7 @@ static bool delete_field_owned(const char* measurement_name, const char* field_n
     tsdb_write_lock(&s_tsdb);
   }
   atomic_fetch_add(&s_tsdb.schema_gen, 1);
+  atomic_store(&s_tsdb.records_deleted, true);
   bool result = timeseries_delete_by_measurement_and_field(&s_tsdb, measurement_name, field_name);
   // Invalidate caches even on partial failure and bump schema_gen under
   // type_cache_mutex via tsdb_clear_type_cache() after flash deletion finishes.

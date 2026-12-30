@@ -71,6 +71,7 @@ typedef struct timeseries_page_stream_writer {
 
   // Batch snapshot for compaction (when non-NULL, cache ops go through batch)
   tsdb_page_cache_snapshot_t *batch_snapshot;
+  tsdb_page_place_t place;  // of the pages written, set before the start
 
 } timeseries_page_stream_writer_t;
 

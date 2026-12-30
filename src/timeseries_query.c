@@ -5,8 +5,10 @@
 #include "timeseries_iterator.h"
 #include "timeseries_metadata.h"
 #include "timeseries_multi_series_iterator.h"
+#include "timeseries_page_cache.h"
 #include "timeseries_page_cache_snapshot.h"
 #include "timeseries_points_iterator.h"
+#include "timeseries_record_order.h"
 #include "timeseries_string_list.h"
 
 #include "esp_log.h"
@@ -18,11 +20,17 @@
 
 static const char *TAG = "timeseries_query";
 
-// Snapshots own headers, not flash bytes. Hold flash_write_mutex only while
-// this query can still read flash (L0 pages are appended in place); iterator
-// next/deinit operate on owned RAM. The pages this query's snapshot lists
-// cannot be erased or reused while it runs (timeseries_epoch.h), so it does
-// not need to hold off region allocation.
+/* Rows allocated up front for a roll-up (24 bytes each with one field). */
+#define QUERY_ROLLUP_INITIAL_ROWS 256
+
+// Snapshots own headers, not flash bytes. Hold flash_write_mutex until the
+// series, their types and their records are known, so that one state of the
+// database is queried. The records themselves are read while the result is
+// built, without the mutex: a stored record's points never change. A query can
+// read for a long time, and an insert on a full partition cannot wait for it. So
+// between two records it holds no page (timeseries_epoch.h). If the page of the
+// next record is gone, because it was dropped or merged into another one, the
+// records are listed again and the query goes on behind the last point it has.
 typedef struct {
   timeseries_db_t *db;
   bool held;
@@ -189,9 +197,10 @@ bool timeseries_query_execute(timeseries_db_t *db,
   /* The measurement-ID cache is guarded by flash_write_mutex, held above. */
   uint32_t measurement_id = 0;
   if (!tsdb_meas_cache_lookup(db, query->measurement_name, &measurement_id)) {
-    if (!tsdb_find_measurement_id(db, query->measurement_name, &measurement_id)) {
+    const tsdb_lookup_t found = tsdb_lookup_measurement_id(db, query->measurement_name, &measurement_id);
+    if (found != TSDB_LOOKUP_FOUND) {
       ESP_LOGW(TAG, "Measurement '%s' not found.", query->measurement_name);
-      ok = true; /* empty result   */
+      ok = found == TSDB_LOOKUP_ABSENT; /* empty result   */
       goto cleanup;
     }
     tsdb_meas_cache_store(db, query->measurement_name, measurement_id);
@@ -469,12 +478,20 @@ static size_t find_or_create_column(timeseries_query_result_t *result,
   return new_col_index;
 }
 
+/* Rows the arrays of a result have room for, and the most it probably gets:
+ * the raw points, windows or limit of the query, whichever is least. */
+typedef struct {
+  size_t allocated, expected;
+} row_capacity_t;
+
 /**
  * @brief Ensure the result has capacity for the requested number of rows.
- *        Grows by doubling to amortize allocation cost.
+ *        Grows by doubling to amortize allocation cost, but not beyond the
+ *        rows expected at most as long as those are enough.
  */
 static bool ensure_result_capacity(timeseries_query_result_t *result,
-                                   size_t *capacity, size_t required) {
+                                   row_capacity_t *rows, size_t required) {
+  size_t *capacity = &rows->allocated;
   if (required <= *capacity) {
     return true;
   }
@@ -488,6 +505,7 @@ static bool ensure_result_capacity(timeseries_query_result_t *result,
     }
     new_cap *= 2;
   }
+  if (required <= rows->expected && new_cap > rows->expected) new_cap = rows->expected;
   uint64_t *new_ts = realloc(result->timestamps, new_cap * sizeof(uint64_t));
   if (!new_ts) {
     ESP_LOGE(TAG, "OOM expanding timestamps capacity to %zu", new_cap);
@@ -527,7 +545,7 @@ static bool ensure_result_capacity(timeseries_query_result_t *result,
  * @return The row index corresponding to this timestamp
  */
 static size_t find_or_create_row(timeseries_query_result_t *result,
-                                 uint64_t ts, size_t *capacity,
+                                 uint64_t ts, row_capacity_t *rows,
                                  size_t *hint) {
   // Forward scan from hint (both input and existing data are sorted)
   size_t h = *hint;
@@ -543,7 +561,7 @@ static size_t find_or_create_row(timeseries_query_result_t *result,
 
   // Not found — insert at position h
   size_t insert_pos = h;
-  if (!ensure_result_capacity(result, capacity, result->num_points + 1)) {
+  if (!ensure_result_capacity(result, rows, result->num_points + 1)) {
     return SIZE_MAX;
   }
 
@@ -582,14 +600,14 @@ static bool merge_sorted_field_data(timeseries_query_result_t *result,
                                     const uint64_t *new_ts,
                                     const timeseries_field_value_t *new_vals,
                                     size_t new_count,
-                                    size_t *capacity) {
+                                    row_capacity_t *rows) {
   if (new_count == 0) return true;
 
   size_t old_count = result->num_points;
 
   // Fast path: no existing data — bulk copy
   if (old_count == 0) {
-    if (!ensure_result_capacity(result, capacity, new_count)) return false;
+    if (!ensure_result_capacity(result, rows, new_count)) return false;
     memcpy(result->timestamps, new_ts, new_count * sizeof(uint64_t));
     memcpy(result->columns[col_index].values, new_vals,
            new_count * sizeof(timeseries_field_value_t));
@@ -617,7 +635,7 @@ static bool merge_sorted_field_data(timeseries_query_result_t *result,
   }
   if (insert_count > SIZE_MAX - old_count) return false;
   size_t merged_count = old_count + insert_count;
-  if (!ensure_result_capacity(result, capacity, merged_count)) return false;
+  if (!ensure_result_capacity(result, rows, merged_count)) return false;
 
   // Reverse merge: fill from right to left so we never overwrite unread data
   ssize_t oi = (ssize_t)old_count - 1;
@@ -766,7 +784,7 @@ intersect_series_id_lists(timeseries_series_id_list_t *out,
  * @brief Append a record to the growable array (unsorted).
  *        Persisted revisions resolve duplicates without sorting this array.
  */
-static bool field_record_array_append(series_record_list_t *srl,
+static bool field_record_array_append(timeseries_db_t *db, series_record_list_t *srl,
                                       const timeseries_field_data_header_t *fdh,
                                       uint32_t absolute_offset,
                                       uint32_t page_sequence, const timeseries_fielddata_iterator_t *iterator) {
@@ -783,6 +801,11 @@ static bool field_record_array_append(series_record_list_t *srl,
 
   field_record_info_t *rec = &srl->records[srl->count++];
   rec->record_offset = absolute_offset;
+  rec->start_time = fdh->start_time;
+  rec->end_time = fdh->end_time;
+  rec->points = fdh->record_count;
+  rec->reliable = tsdb_record_times_reliable(db, fdh);
+  rec->order = (uint32_t)(srl->count - 1);
   rec->revision = tsdb_legacy_revision(page_sequence, absolute_offset);
   rec->cached_revision = false;
   // Reuse bytes already in the header-scan window. A boundary-crossing or
@@ -811,83 +834,266 @@ static void query_value_release(timeseries_field_value_t *v) {
     free(v->data.string_val.str);
 }
 
-/* Opens one points iterator per record of a series, in record order. Records
- * that fail to open mark the query incomplete and are left out. Returns the
- * number of iterators placed in sub_iters. */
-static size_t query_open_record_iters(timeseries_db_t *db,
-                                      series_record_list_t *srl,
-                                      timeseries_field_type_e field_type,
-                                      const timeseries_query_t *query,
-                                      timeseries_points_iterator_t *pit_batch,
-                                      timeseries_points_iterator_t **sub_iters,
-                                      bool *complete) {
-  const uint64_t start_bound = query->start_ms > 0 ? (uint64_t)query->start_ms : 0;
-  const uint64_t end_bound = query->end_ms > 0 ? (uint64_t)query->end_ms : 0;
-  size_t idx = 0;
-  for (size_t ri = 0; ri < srl->count; ri++) {
-    field_record_info_t *rec = &srl->records[ri];
-    timeseries_points_iterator_t *pit = &pit_batch[ri];
-    bool ok = timeseries_points_iterator_init_range_with_revision(
-        db, rec->record_offset, rec->record_length,
-        rec->record_count, field_type, rec->data_flags, pit, start_bound, end_bound,
-        rec->cached_revision ? &rec->revision : NULL);
-    if (!ok) { *complete = false; continue; }
-    if (!pit->has_revision) {
-      pit->has_revision = true;
-      pit->revisions.value = rec->revision;
+/* What a query reads from: the records of all its series. */
+struct query_series;
+typedef struct {
+  timeseries_db_t *db;
+  const timeseries_query_t *query;
+  field_info_t *fields;
+  size_t num_fields;
+  series_lookup_t lookup;
+  uint64_t last;     // no later points: those written meanwhile would keep it going
+  uint32_t clock;    // of the page cache, when the records were listed
+  uint32_t listing;  // how often they were
+  const struct query_series *holder;  // for this one the query holds its pages
+} query_records_t;
+
+/* If pages are always gone again before a series gets any further, the query
+ * holds them after so many listings, until it does. */
+#define QUERY_LISTINGS_IN_VAIN 8
+/* It holds them to its end if it had to read timestamps to find the order of
+ * records (timeseries_record_order.h): it would have to do so for each listing.
+ * That is over soon after the start. */
+#define HOLDS_TO_THE_END ((const struct query_series *)-1)
+
+static bool query_list_records(query_records_t *q);
+static bool query_list_again(query_records_t *q);
+
+/* The records of one series, as a source for a multi-points iterator. */
+typedef struct query_series {
+  query_records_t *q;
+  series_record_list_t *srl; /* from query_order_records() */
+  const field_info_t *field;
+  timeseries_field_type_e type;  // of the field when the query began to answer
+  uint32_t listing;  // the one that *srl is from
+  uint64_t from;     // no earlier points
+  bool outdated;     // why a record could not be opened
+  uint8_t in_vain;   // listings since it got further
+} query_series_t;
+
+static int cmp_record_start(const void *a, const void *b) {
+  const field_record_info_t *x = a, *y = b;
+  if (x->start_time != y->start_time) return x->start_time < y->start_time ? -1 : 1;
+  return x->order < y->order ? -1 : x->order > y->order;
+}
+
+static uint64_t query_record_start(void *ctx, size_t i) {
+  const query_series_t *series = ctx;
+  const uint64_t start = series->srl->records[i].start_time;
+  return start > series->from ? start : series->from;
+}
+
+static uint32_t query_record_rank(void *ctx, size_t i) {
+  return ((const query_series_t *)ctx)->srl->records[i].order;
+}
+
+static uint64_t query_range_start(const timeseries_query_t *query) {
+  return query->start_ms > 0 ? (uint64_t)query->start_ms : 0;
+}
+static uint64_t query_range_end(const timeseries_query_t *query) {
+  return query->end_ms > 0 ? (uint64_t)query->end_ms : UINT64_MAX;
+}
+
+/* Reads the points of the record that lie in the query's range and in the
+ * times of the entry. Points outside those (a damaged record) are left out:
+ * the merge may be past them already. */
+static bool query_record_open(void *ctx, size_t i, timeseries_points_iterator_t *pit) {
+  query_series_t *series = ctx;
+  query_records_t *q = series->q;
+  series->outdated = series->listing != q->listing;  // another series found its page gone
+  if (series->outdated) return false;
+  /* The field was deleted meanwhile and stored again with another type. */
+  if (!series->field->readable || series->field->type != series->type) return false;
+  const field_record_info_t *rec = &series->srl->records[i];
+  uint64_t first = query_range_start(q->query), last = q->last;
+  if (query_record_start(ctx, i) > first) first = query_record_start(ctx, i);
+  if (rec->end_time < last) last = rec->end_time;
+  if (q->holder == series && query_record_start(ctx, i) > series->from) q->holder = NULL;
+  if (!q->holder) {
+    tsdb_epoch_idle(q->db, false);
+    series->outdated = !tsdb_pagecache_same_page(q->db, rec->record_offset, q->clock);
+  }
+  const bool opened = !series->outdated &&
+      timeseries_points_iterator_init_range_with_revision(
+          q->db, rec->record_offset, rec->record_length, rec->record_count, series->type, rec->data_flags, pit,
+          first, last, rec->cached_revision ? &rec->revision : NULL);
+  if (!q->holder) tsdb_epoch_idle(q->db, true);
+  if (!opened) return false;
+  if (!pit->has_revision) {
+    pit->has_revision = true;
+    pit->revisions.value = rec->revision;
+  }
+  return true;
+}
+
+static bool query_records_renew(void *ctx, uint64_t from, size_t *count) {
+  query_series_t *series = ctx;
+  query_records_t *q = series->q;
+  if (!series->outdated) return false;
+  if (series->listing == q->listing) {
+    series->in_vain = from > series->from ? 0 : series->in_vain + 1;
+    if (series->in_vain == QUERY_LISTINGS_IN_VAIN) q->holder = series;
+    if (!query_list_again(q)) return false;
+  }
+  series->listing = q->listing;
+  series->from = from;
+  series_record_list_t *srl = series->srl;
+  size_t kept = 0;
+  for (size_t i = 0; i < srl->count; i++)
+    if (srl->records[i].end_time >= from) srl->records[kept++] = srl->records[i];
+  *count = srl->count = kept;
+  return true;
+}
+
+/* Settle which points each record of the series has in the range, and sort the
+ * records by their first point. A record whose header cannot be relied on is
+ * replaced by its spans in the range (timeseries_record_order.h): its header
+ * neither says when it starts nor whether it reaches into the range. */
+static bool query_order_records(timeseries_db_t *db, uint64_t start, uint64_t end, series_record_list_t *srl) {
+  series_record_list_t out = {.series_id = srl->series_id};
+  bool ok = true;
+  for (size_t i = 0; ok && i < srl->count; i++) {
+    const field_record_info_t *rec = &srl->records[i];
+    tsdb_record_span_t header_span = {rec->start_time, rec->end_time, rec->record_count}, *spans = &header_span;
+    size_t count = 1;
+    if (!rec->reliable) {
+      const timeseries_field_data_header_t header = {.flags = rec->data_flags, .record_count = rec->record_count,
+                                                     .record_length = rec->record_length,
+                                                     .start_time = rec->start_time, .end_time = rec->end_time};
+      switch (tsdb_record_spans(db, rec->record_offset, &header, &spans, &count)) {
+        case TSDB_RECORD_ORDERED:
+        case TSDB_RECORD_UNORDERED: break;
+        case TSDB_RECORD_UNREADABLE:  // opening it says so, if the query reaches it
+          spans = &header_span;
+          count = 1;
+          break;
+        default: ok = false; break;
+      }
     }
-    sub_iters[idx] = pit;
-    idx++;
+    for (size_t k = 0; ok && k < count; k++) {
+      if (spans[k].last < start || spans[k].first > end) continue;
+      if (out.count == out.capacity) {
+        size_t capacity = out.capacity ? out.capacity * 2 : srl->count + 4;
+        field_record_info_t *grown = realloc(out.records, capacity * sizeof(*grown));
+        if (!grown) {
+          ok = false;
+          break;
+        }
+        out.records = grown;
+        out.capacity = capacity;
+      }
+      out.records[out.count] = *rec;
+      out.records[out.count].start_time = spans[k].first;
+      out.records[out.count].end_time = spans[k].last;
+      out.records[out.count++].points = spans[k].points;
+    }
+    if (spans != &header_span) free(spans);
   }
-  return idx;
+  if (ok && out.count > 1) qsort(out.records, out.count, sizeof(*out.records), cmp_record_start);
+  free_record_array(srl);
+  *srl = out;
+  return ok;
 }
 
-static void query_close_record_iters(timeseries_points_iterator_t **sub_iters,
-                                     size_t count) {
-  for (size_t i = 0; i < count; i++) {
-    if (sub_iters[i]) timeseries_points_iterator_deinit(sub_iters[i]);
-  }
+/* Merges the records of *series, which must outlive *mpit. */
+static bool query_open_series(query_series_t *series, timeseries_multi_points_iterator_t *mpit) {
+  series->listing = series->q->listing;
+  const timeseries_points_source_t source = {
+      .ctx = series,
+      .count = series->srl->count,
+      .start = query_record_start,
+      .rank = query_record_rank,
+      .open = query_record_open,
+      .renew = query_records_renew,
+  };
+  return timeseries_multi_points_iterator_init_source(&source, mpit);
 }
 
-/* Deinits a multi-points iterator together with the record iterators it merges. */
-static void query_close_multi_points(timeseries_multi_points_iterator_t *mpit) {
-  for (size_t i = 0; i < mpit->sub_count; i++) {
-    if (mpit->subs[i].sub_iter)
-      timeseries_points_iterator_deinit(mpit->subs[i].sub_iter);
+/* Sets fld->type and fld->readable from the metadata. False if a type could
+ * not be looked up. */
+static bool query_resolve_type(timeseries_db_t *db, field_info_t *fld) {
+  // Determine a consistent field_type for all series in this field
+  timeseries_field_type_e field_type = TIMESERIES_FIELD_TYPE_FLOAT;
+  bool field_type_determined = false;
+
+  // Few series have their types in the cache. Of many, each one missing there
+  // would cost a scan of the metadata: one scan for all is cheaper.
+  uint8_t *types = NULL;
+  if (fld->num_series > db->type_cache_size / 2) {
+    types = malloc(fld->num_series);
+    if (!types || !tsdb_lookup_series_types(db, fld->series_ids.ids, fld->num_series, types)) {
+      free(types);
+      return false;
+    }
   }
-  timeseries_multi_points_iterator_deinit(mpit);
+
+  bool ok = true;
+  for (size_t s = 0; s < fld->num_series; s++) {
+    timeseries_field_type_e series_type = TIMESERIES_FIELD_TYPE_FLOAT;
+    tsdb_series_type_status_t status;
+    if (types) {
+      status = types[s] == TSDB_NO_SERIES_TYPE ? TSDB_SERIES_TYPE_ABSENT : TSDB_SERIES_TYPE_FOUND;
+      series_type = (timeseries_field_type_e)types[s];
+    } else {
+      status = tsdb_lookup_series_type_status(db, fld->series_lists[s].series_id.bytes, &series_type);
+    }
+    if (status == TSDB_SERIES_TYPE_UNKNOWN) {
+      ok = false;
+      break;
+    }
+    if (status == TSDB_SERIES_TYPE_ABSENT) {
+      ESP_LOGW(TAG,
+               "No type in metadata for series=%.2X%.2X%.2X%.2X..., "
+               "field='%s'. Leaving the series out.",
+               fld->series_lists[s].series_id.bytes[0],
+               fld->series_lists[s].series_id.bytes[1],
+               fld->series_lists[s].series_id.bytes[2],
+               fld->series_lists[s].series_id.bytes[3], fld->field_name);
+      // A power cut while a series is registered can leave its ID (or part
+      // of one) in the field list and nothing else. Its records, if any,
+      // cannot be decoded; the other series of the field can.
+      fld->series_lists[s].count = 0;
+      continue;
+    }
+
+    if (!field_type_determined) {
+      field_type = series_type;
+      field_type_determined = true;
+    } else if (series_type != field_type) {
+      ESP_LOGE(
+          TAG,
+          "Field '%s' has conflicting series types (%d != %d). Skipping.",
+          fld->field_name, (int)series_type, (int)field_type);
+      field_type_determined = false;
+      break;
+    }
+  }
+  free(types);
+  fld->type = field_type;
+  fld->readable = ok && field_type_determined;
+  return ok;
 }
 
-static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
-                                size_t num_fields,
-                                const timeseries_query_t *query,
-                                timeseries_query_result_t *result, bool *out_ok,
-                                query_read_guard_t *guard) {
-  *out_ok = false;
+static bool query_any_records(const field_info_t *fields, size_t num_fields) {
+  for (size_t f = 0; f < num_fields; f++)
+    for (size_t s = 0; s < fields[f].num_series; s++)
+      if (fields[f].series_lists[s].count > 0) return true;
+  return false;
+}
+
+/* A single pass over the pages, to gather the records of all series. Caller
+ * holds flash_write_mutex. */
+static bool query_list_records(query_records_t *q) {
+  timeseries_db_t *db = q->db;
+  const uint64_t start_bound = query_range_start(q->query);
+  const uint64_t end_bound = q->query->end_ms > 0 ? (uint64_t)q->query->end_ms : 0;
   bool complete = true;
-  if (!db || !fields_array || num_fields == 0 || !query || !result) {
-    ESP_LOGW(TAG, "Invalid input to fetch_series_data");
-    return 0;
-  }
-  const uint64_t start_bound = query->start_ms > 0 ? (uint64_t)query->start_ms : 0;
-  const uint64_t end_bound = query->end_ms > 0 ? (uint64_t)query->end_ms : 0;
-
-  size_t result_capacity = 0; /* local capacity tracker (thread-safe) */
-
-  // --------------------------------------------------------------------------
-  // PART A: Single pass to gather the record_info linked-lists for each series
-  // --------------------------------------------------------------------------
-  series_lookup_t srl_tbl = {0};
-  if (!series_lookup_build(fields_array, num_fields, &srl_tbl)) {
-    ESP_LOGE(TAG, "OOM building series-id lookup table");
-    return 0;
-  }
+  q->clock = tsdb_pagecache_clock();
 
   timeseries_page_cache_iterator_t page_iter;
   if (!timeseries_page_cache_iterator_init(db, &page_iter)) {
     ESP_LOGE(TAG, "Failed to init page iterator");
-    series_lookup_free(&srl_tbl);
-    return 0;
+    return false;
   }
 
   timeseries_page_header_t hdr;
@@ -917,13 +1123,16 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
     // A cached L0 used length also avoids reading the erased tail. The same
     // sequence check as the insert path rejects occupancy from recycled pages.
     size_t usage_slot = (page_offset / TIMESERIES_FIELD_DATA_PAGE_SIZE) % TSDB_L0_USAGE_CACHE_SIZE;
-    if (db->l0_usage_cache && hdr.field_data_level == 0 && hdr.sequence_num != 0 &&
-        db->l0_usage_cache[usage_slot].offset == page_offset &&
+    const bool use_usage = db->l0_usage_cache && hdr.field_data_level == 0 && hdr.sequence_num != 0;
+    bool bounds_known = false;
+    if (use_usage && db->l0_usage_cache[usage_slot].offset == page_offset &&
         db->l0_usage_cache[usage_slot].sequence == hdr.sequence_num &&
         db->l0_usage_cache[usage_slot].used <= page_size) {
       if ((start_bound != 0 && db->l0_usage_cache[usage_slot].max_time < start_bound) ||
           (end_bound != 0 && db->l0_usage_cache[usage_slot].min_time > end_bound))
         continue;
+      bounds_known = db->l0_usage_cache[usage_slot].min_time != 0 ||
+                     db->l0_usage_cache[usage_slot].max_time != UINT64_MAX;
       page_size = db->l0_usage_cache[usage_slot].used;
     }
 
@@ -964,8 +1173,6 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
     int page_records_matched = 0;
     while (timeseries_fielddata_iterator_next(&fdata_iter, &fdh)) {
       used = fdata_iter.offset;
-      if (fdh.start_time < min_time) min_time = fdh.start_time;
-      if (fdh.end_time > max_time) max_time = fdh.end_time;
       page_records++;
       // Skip if flagged as deleted
       if ((fdh.flags & TSDB_FIELDDATA_FLAG_DELETED) == 0) {
@@ -979,19 +1186,31 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
                                  fdata_iter.current_record_offset +
                                  sizeof(timeseries_field_data_header_t);
 
+      if (use_usage && !bounds_known) {
+        uint64_t oldest, newest;
+        tsdb_record_order_t order = tsdb_record_oldest_newest(db, absolute_offset, &fdh, &oldest, &newest);
+        if (order == TSDB_RECORD_UNREADABLE || order == TSDB_RECORD_FAILED) {  // never skip the page
+          oldest = 0;
+          newest = UINT64_MAX;
+        }
+        if (oldest < min_time) min_time = oldest;
+        if (newest > max_time) max_time = newest;
+      }
+
       /* Fast path: single probe instead of nested loops */
-      series_record_list_t *srl = series_lookup_find(&srl_tbl, fdh.series_id);
+      series_record_list_t *srl = series_lookup_find(&q->lookup, fdh.series_id);
       if (srl) {
         // Skip records entirely outside the query time range
-        if (end_bound != 0 && fdh.start_time > end_bound) continue;
-        if (start_bound != 0 && fdh.end_time < start_bound) continue;
+        // (as far as the header can tell; query_order_records() checks the rest)
+        if (tsdb_record_times_reliable(db, &fdh) && ((end_bound != 0 && fdh.start_time > end_bound) ||
+                                                 (start_bound != 0 && fdh.end_time < start_bound))) continue;
         records_found++;
         page_records_matched++;
         bool is_compressed = (fdh.flags & TSDB_FIELDDATA_FLAG_COMPRESSED) == 0;
         ESP_LOGD(TAG, "MATCH: series %02X%02X%02X%02X... @0x%08X count=%u len=%u compressed=%d",
                  fdh.series_id[0], fdh.series_id[1], fdh.series_id[2], fdh.series_id[3],
                  (unsigned int)absolute_offset, fdh.record_count, fdh.record_length, is_compressed);
-        if (!field_record_array_append(srl, &fdh, absolute_offset,
+        if (!field_record_array_append(db, srl, &fdh, absolute_offset,
                                        hdr.sequence_num, &fdata_iter)) complete = false;
       } else {
         ESP_LOGD(TAG, "No match for series %02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X (flags=0x%02X, records=%u)",
@@ -1003,9 +1222,9 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
       }
     } // end while fielddata_iterator
     if (fdata_iter.read_error) complete = false;
-    else if (db->l0_usage_cache && hdr.field_data_level == 0 && hdr.sequence_num != 0) {
+    else if (use_usage && !bounds_known) {
       // Warm occupancy and time bounds even when the first access after boot
-      // is a query. All record headers, including other series, were scanned.
+      // is a query. All records, including other series, were looked at.
       db->l0_usage_cache[usage_slot].offset = page_offset;
       db->l0_usage_cache[usage_slot].sequence = hdr.sequence_num;
       db->l0_usage_cache[usage_slot].used = used;
@@ -1021,6 +1240,89 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
 
   ESP_LOGD(TAG, "Page scan: %d pages, %d field_data pages, %d records",
            pages_processed, field_data_pages, records_found);
+  for (size_t f = 0; f < q->num_fields; f++) complete = query_resolve_type(db, &q->fields[f]) && complete;
+  return complete;
+}
+
+static bool query_order_all(query_records_t *q) {
+  uint64_t newest = 0;
+  for (size_t f = 0; f < q->num_fields; f++)
+    for (size_t s = 0; s < q->fields[f].num_series; s++) {
+      series_record_list_t *srl = &q->fields[f].series_lists[s];
+      for (size_t i = 0; i < srl->count && !q->holder; i++)
+        if (!srl->records[i].reliable) q->holder = HOLDS_TO_THE_END;
+      if (srl->count > 0 && !query_order_records(q->db, query_range_start(q->query), q->last, srl)) return false;
+      for (size_t i = 0; i < srl->count; i++)
+        if (srl->records[i].end_time > newest) newest = srl->records[i].end_time;
+    }
+  if (newest < q->last) q->last = newest;
+  return true;
+}
+
+/* The records of all series as they are now. */
+static bool query_list_again(query_records_t *q) {
+  for (size_t f = 0; f < q->num_fields; f++)
+    for (size_t s = 0; s < q->fields[f].num_series; s++) {
+      series_record_list_t *srl = &q->fields[f].series_lists[s];
+      free_record_array(srl);
+      srl->count = 0;
+    }
+  q->listing++;
+  ESP_LOGD(TAG, "Pages of this query are gone; listing its records again");
+  tsdb_epoch_idle(q->db, false);
+  if (q->db->flash_write_mutex) tsdb_write_lock(q->db);
+  bool ok = query_list_records(q);
+  if (q->db->flash_write_mutex) xSemaphoreGive(q->db->flash_write_mutex);
+  ok = ok && query_order_all(q);
+  if (!q->holder) tsdb_epoch_idle(q->db, true);
+  return ok;
+}
+
+static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
+                                size_t num_fields,
+                                const timeseries_query_t *query,
+                                timeseries_query_result_t *result, bool *out_ok,
+                                query_read_guard_t *guard) {
+  *out_ok = false;
+  bool complete = true;
+  if (!db || !fields_array || num_fields == 0 || !query || !result) {
+    ESP_LOGW(TAG, "Invalid input to fetch_series_data");
+    return 0;
+  }
+  const uint64_t start_bound = query->start_ms > 0 ? (uint64_t)query->start_ms : 0;
+  const uint64_t end_bound = query->end_ms > 0 ? (uint64_t)query->end_ms : 0;
+
+  row_capacity_t rows = {0};
+
+  // --------------------------------------------------------------------------
+  // PART A: Gather the records of each series. All series in a field have to
+  // share the same type.
+  // --------------------------------------------------------------------------
+  query_records_t q = {
+      .db = db, .query = query, .fields = fields_array, .num_fields = num_fields, .last = query_range_end(query)};
+  if (!series_lookup_build(fields_array, num_fields, &q.lookup)) {
+    ESP_LOGE(TAG, "OOM building series-id lookup table");
+    return 0;
+  }
+  complete = query_list_records(&q);
+
+  // Early exit: no records found — return empty result without creating columns
+  if (!query_any_records(fields_array, num_fields)) {
+    *out_ok = complete;
+    series_lookup_free(&q.lookup);
+    return 0;
+  }
+
+  // --------------------------------------------------------------------------
+  // PART B: Let writers go on
+  // --------------------------------------------------------------------------
+  query_read_unlock(guard);
+  complete = complete && query_order_all(&q);
+  if (!query_any_records(fields_array, num_fields)) {  // none reaches into the range after all
+    *out_ok = complete;
+    series_lookup_free(&q.lookup);
+    return 0;
+  }
 
   // Pre-estimate result capacity from collected record counts.
   // Take the max across fields (not the sum), because each field stores the
@@ -1031,100 +1333,48 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
       size_t field_points = 0;
       for (size_t s = 0; s < fields_array[f].num_series; s++) {
         for (size_t i = 0; i < fields_array[f].series_lists[s].count; i++) {
-          field_points += fields_array[f].series_lists[s].records[i].record_count;
+          field_points += fields_array[f].series_lists[s].records[i].points;
         }
       }
       if (field_points > estimated_points)
         estimated_points = field_points;
     }
-    // Bound by rollup interval: aggregation reduces point count
     if (query->rollup_interval > 0 && query->start_ms > 0 && query->end_ms > query->start_ms) {
-      size_t rollup_estimate = (size_t)((query->end_ms - query->start_ms) / query->rollup_interval) + 1;
-      if (rollup_estimate < estimated_points) {
-        estimated_points = rollup_estimate;
-      }
+      uint64_t windows = (uint64_t)(query->end_ms - query->start_ms) / query->rollup_interval + 1;
+      if (windows < estimated_points) estimated_points = (size_t)windows;
     }
     if (query->limit > 0 && estimated_points > (size_t)query->limit) {
       estimated_points = (size_t)query->limit;
     }
+    rows.expected = estimated_points;
+    // A roll-up returns one row per occupied window. How many are occupied is
+    // not known, so start with few rows at most and let the result grow.
+    if (query->rollup_interval > 0 && estimated_points > QUERY_ROLLUP_INITIAL_ROWS) {
+      estimated_points = QUERY_ROLLUP_INITIAL_ROWS;
+    }
     ESP_LOGD(TAG, "Estimated %" PRIu32 " points from record headers", (uint32_t)estimated_points);
     if (estimated_points > 0) {
-      result_capacity = estimated_points;
-      result->timestamps = malloc(result_capacity * sizeof(uint64_t));
+      rows.allocated = estimated_points;
+      result->timestamps = malloc(rows.allocated * sizeof(uint64_t));
       if (!result->timestamps) {
-        ESP_LOGE(TAG, "OOM pre-allocating %" PRIu32 " timestamps", (uint32_t)result_capacity);
-        result_capacity = 0;
+        ESP_LOGE(TAG, "OOM pre-allocating %" PRIu32 " timestamps", (uint32_t)rows.allocated);
+        rows.allocated = 0;
       }
     }
   }
 
-  // Early exit: no records found — return empty result without creating columns
-  if (result_capacity == 0 && result->num_points == 0) {
-    bool any_records = false;
-    for (size_t f = 0; f < num_fields && !any_records; f++) {
-      for (size_t s = 0; s < fields_array[f].num_series && !any_records; s++) {
-        if (fields_array[f].series_lists[s].count > 0) any_records = true;
-      }
-    }
-    if (!any_records) {
-      *out_ok = complete;
-      series_lookup_free(&srl_tbl);
-      return 0;
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // PART B: Verify that all series in each field share the same type
-  // --------------------------------------------------------------------------
   size_t total_points_aggregated = 0;
+  if (!q.holder) tsdb_epoch_idle(db, true);  // see query_read_guard_t
 
   timeseries_aggregation_method_e agg_method = query->aggregate_method;
 
-  for (size_t f = 0; f < num_fields; f++) {
+  // A failed query returns nothing, so the first failure ends it.
+  for (size_t f = 0; f < num_fields && complete; f++) {
     field_info_t *fld = &fields_array[f];
-    if (fld->num_series == 0) {
+    if (!fld->readable) {
       continue;
     }
-
-    // Determine a consistent field_type for all series in this field
-    timeseries_field_type_e field_type = TIMESERIES_FIELD_TYPE_FLOAT;
-    bool field_type_determined = false;
-    bool skip_this_field = false;
-
-    for (size_t s = 0; s < fld->num_series; s++) {
-      timeseries_field_type_e series_type;
-      // Use cached lookup (Phase 2 optimization)
-      bool found_type = tsdb_lookup_series_type_cached(
-          db, fld->series_lists[s].series_id.bytes, &series_type);
-      if (!found_type) {
-        ESP_LOGW(TAG,
-                 "No type in metadata for series=%.2X%.2X%.2X%.2X..., "
-                 "field='%s'. Skipping.",
-                 fld->series_lists[s].series_id.bytes[0],
-                 fld->series_lists[s].series_id.bytes[1],
-                 fld->series_lists[s].series_id.bytes[2],
-                 fld->series_lists[s].series_id.bytes[3], fld->field_name);
-        skip_this_field = true;
-        break;
-      }
-
-      if (!field_type_determined) {
-        field_type = series_type;
-        field_type_determined = true;
-      } else if (series_type != field_type) {
-        ESP_LOGE(
-            TAG,
-            "Field '%s' has conflicting series types (%d != %d). Skipping.",
-            fld->field_name, (int)series_type, (int)field_type);
-        skip_this_field = true;
-        break;
-      }
-    }
-
-    if (!field_type_determined || skip_this_field) {
-      // No valid type or conflict => skip aggregator for this field
-      continue;
-    }
+    const timeseries_field_type_e field_type = fld->type;
 
     // ----------------------------------------------------------------------
     // PART C: Build multi_points_iterator per series, unify via
@@ -1135,11 +1385,11 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
     // present). This is the column we'll store all aggregated points into.
     size_t col_index =
         find_or_create_column(result, fld->field_name, field_type,
-                              result_capacity);
+                              rows.allocated);
 
     if (col_index == SIZE_MAX) {
       complete = false;
-      /* Fatal for this field – skip it but keep processing others */
+      /* Fatal: ends the query */
       continue;
     }
 
@@ -1151,40 +1401,20 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
     if (query->rollup_interval == 0) {
       // ====================================================================
       // PASS-THROUGH MODE: process each series independently.
-      // Only one series' iterators are alive at a time, reducing peak memory
-      // from O(num_series × data_per_series) to O(data_per_series).
+      // Only the records of one series that overlap in time are open at once.
       // find_or_create_row maintains sorted timestamp order via insertion.
       // ====================================================================
-      for (size_t s = 0; s < fld->num_series && !field_limit_reached; s++) {
+      for (size_t s = 0; s < fld->num_series && !field_limit_reached && complete; s++) {
         series_record_list_t *srl = &fld->series_lists[s];
-        if (srl->count == 0) continue;
-
-        // Allocate iterators for this series only
-        timeseries_points_iterator_t *pit_batch =
-            calloc(srl->count, sizeof(timeseries_points_iterator_t));
-        timeseries_points_iterator_t **sub_iters =
-            calloc(srl->count, sizeof(*sub_iters));
-        if (!pit_batch || !sub_iters) {
-          free(pit_batch); free(sub_iters);
-          complete = false;
-          ESP_LOGE(TAG, "OOM: series iter alloc for field='%s'", fld->field_name);
-          continue;
-        }
-
-        size_t idx = query_open_record_iters(db, srl, field_type, query,
-                                             pit_batch, sub_iters, &complete);
-
-        if (f + 1 == num_fields && s + 1 == fld->num_series)
-          query_read_unlock(guard);
-
-        if (idx > 0) {
+        if (srl->count > 0) {
+          query_series_t series = {.q = &q, .srl = srl, .field = fld, .type = field_type};
           timeseries_multi_points_iterator_t mpit;
-          if (timeseries_multi_points_iterator_init(sub_iters, NULL, idx, &mpit)) {
+          if (query_open_series(&series, &mpit)) {
             // Pre-compute total record count to avoid repeated buffer doubling,
             // which causes OOM due to peak memory (old + new buffer during realloc).
             size_t total_records = 0;
             for (size_t ri = 0; ri < srl->count; ri++) {
-              total_records += srl->records[ri].record_count;
+              total_records += srl->records[ri].points;
             }
             // Apply query limit if set
             if (query->limit != 0 && total_records > query->limit) {
@@ -1202,7 +1432,13 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
             if (buf_ok) {
               uint64_t ts;
               timeseries_field_value_t val;
-              while (timeseries_multi_points_iterator_next(&mpit, &ts, &val)) {
+              for (;;) {
+                // Before reading on: the next point may be in another record.
+                if (query->limit != 0 && inserted_for_this_field >= query->limit) {
+                  field_limit_reached = true;
+                  break;
+                }
+                if (!timeseries_multi_points_iterator_next(&mpit, &ts, &val)) break;
                 if (start_bound != 0 && ts < start_bound) {
                   query_value_release(&val);
                   continue;
@@ -1211,12 +1447,6 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
                   query_value_release(&val);
                   break;
                 }
-                if (query->limit != 0 && inserted_for_this_field >= query->limit) {
-                  query_value_release(&val);
-                  field_limit_reached = true;
-                  break;
-                }
-
                 // Grow buffer if needed
                 if (buf_count == buf_cap) {
                   size_t new_cap = buf_cap * 2;
@@ -1243,10 +1473,15 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
                 total_points_aggregated++;
               }
 
+              if (mpit.failed) {
+                complete = false;
+                ESP_LOGE(TAG, "Failed reading a record of field '%s'", fld->field_name);
+              }
+
               // Merge buffered points into result — O(n + m) instead of O(n²)
               if (buf_count > 0) {
                 if (!merge_sorted_field_data(result, col_index, buf_ts, buf_vals,
-                                             buf_count, &result_capacity)) {
+                                             buf_count, &rows)) {
                   complete = false;
                   ESP_LOGE(TAG, "OOM merging result for field '%s'", fld->field_name);
                   // A failed merge has not transferred ownership to the result.
@@ -1263,20 +1498,16 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
             free(buf_ts);
             free(buf_vals);
 
-            // Cleanup immediately: deinit sub-iterators through the multi_points_iterator
-            query_close_multi_points(&mpit);
+            timeseries_multi_points_iterator_deinit(&mpit);
           } else {
             complete = false;
-            query_close_record_iters(sub_iters, idx);
           }
         }
-
-        free(sub_iters);
-        free(pit_batch);
       } // end sequential series processing
     } else {
       // ====================================================================
-      // AGGREGATION MODE: all iterators alive, use multi_series_iterator
+      // AGGREGATION MODE: every series is merged at the same time, each with
+      // its records that overlap the current window open
       // ====================================================================
 
       // Build a multi_points_iterator for each series.
@@ -1284,56 +1515,29 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
           calloc(fld->num_series, sizeof(*series_multi_iters));
       timeseries_multi_points_iterator_t *mpit_batch =
           calloc(fld->num_series, sizeof(timeseries_multi_points_iterator_t));
-      timeseries_points_iterator_t **pit_batches =
-          calloc(fld->num_series, sizeof(timeseries_points_iterator_t *));
-      if (!series_multi_iters || !mpit_batch || !pit_batches) {
+      query_series_t *series_batch = calloc(fld->num_series, sizeof(*series_batch));
+      if (!series_multi_iters || !mpit_batch || !series_batch) {
         free(series_multi_iters);
         free(mpit_batch);
-        free(pit_batches);
+        free(series_batch);
         complete = false;
         ESP_LOGE(TAG, "OOM: cannot allocate iterator arrays for field='%s'",
                  fld->field_name);
         continue;
       }
 
-      for (size_t s = 0; s < fld->num_series; s++) {
-        series_record_list_t *srl = &fld->series_lists[s];
-        if (srl->count == 0) continue;
-
-        timeseries_points_iterator_t *pit_batch =
-            calloc(srl->count, sizeof(timeseries_points_iterator_t));
-        timeseries_points_iterator_t **sub_iters =
-            calloc(srl->count, sizeof(*sub_iters));
-        if (!pit_batch || !sub_iters) {
-          free(pit_batch); free(sub_iters);
+      for (size_t s = 0; s < fld->num_series && complete; s++) {
+        if (fld->series_lists[s].count == 0) continue;
+        series_batch[s] = (query_series_t){.q = &q, .srl = &fld->series_lists[s], .field = fld, .type = field_type};
+        if (query_open_series(&series_batch[s], &mpit_batch[s])) {
+          series_multi_iters[s] = &mpit_batch[s];
+        } else {
           complete = false;
-          ESP_LOGE(TAG, "OOM building sub-iter structures for field='%s'",
-                   fld->field_name);
-          continue;
         }
-        pit_batches[s] = pit_batch;
-
-        size_t idx = query_open_record_iters(db, srl, field_type, query,
-                                             pit_batch, sub_iters, &complete);
-
-        if (f + 1 == num_fields && s + 1 == fld->num_series)
-          query_read_unlock(guard);
-
-        if (idx > 0) {
-          timeseries_multi_points_iterator_t *mpit = &mpit_batch[s];
-          if (timeseries_multi_points_iterator_init(sub_iters, NULL, idx, mpit)) {
-            series_multi_iters[s] = mpit;
-          } else {
-            complete = false;
-            query_close_record_iters(sub_iters, idx);
-          }
-        }
-
-        free(sub_iters);
       } // end for each series in field
 
       timeseries_multi_series_iterator_t ms_iter;
-      if (!timeseries_multi_series_iterator_init(
+      if (!complete || !timeseries_multi_series_iterator_init(
               series_multi_iters, fld->num_series, query->rollup_interval,
               agg_method, &ms_iter)) {
         complete = false;
@@ -1344,7 +1548,7 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
          * so fields sampled a few ms apart landed in separate rows. */
         timeseries_multi_series_iterator_align(&ms_iter, start_bound);
         size_t agg_hint = 0;
-        while (true) {
+        while (query->limit == 0 || inserted_for_this_field < query->limit) {
           uint64_t rollup_ts = 0;
           timeseries_field_value_t val_agg;
           if (!timeseries_multi_series_iterator_next(&ms_iter, &rollup_ts, &val_agg))
@@ -1358,12 +1562,7 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
             query_value_release(&val_agg);
             break;
           }
-          if (query->limit != 0 && inserted_for_this_field >= query->limit) {
-            query_value_release(&val_agg);
-            break;
-          }
-
-          size_t row_index = find_or_create_row(result, rollup_ts, &result_capacity, &agg_hint);
+          size_t row_index = find_or_create_row(result, rollup_ts, &rows, &agg_hint);
           if (row_index == SIZE_MAX) {
             complete = false;
             ESP_LOGE(TAG, "OOM inserting new result row – aborting field '%s'", fld->field_name);
@@ -1387,17 +1586,21 @@ static size_t fetch_series_data(timeseries_db_t *db, field_info_t *fields_array,
       // Cleanup: deinit iterators, then free batch allocations
       for (size_t s = 0; s < fld->num_series; s++) {
         if (series_multi_iters[s]) {
-          query_close_multi_points(series_multi_iters[s]);
+          if (series_multi_iters[s]->failed) {
+            complete = false;
+            ESP_LOGE(TAG, "Failed reading a record of field '%s'", fld->field_name);
+          }
+          timeseries_multi_points_iterator_deinit(series_multi_iters[s]);
         }
-        free(pit_batches[s]);
       }
       free(series_multi_iters);
       free(mpit_batch);
-      free(pit_batches);
+      free(series_batch);
     } // end aggregation mode
   } // end for each field
+  tsdb_epoch_idle(db, false);
 
-  series_lookup_free(&srl_tbl);
+  series_lookup_free(&q.lookup);
 
   *out_ok = complete;
   return total_points_aggregated;

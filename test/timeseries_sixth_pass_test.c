@@ -19,6 +19,7 @@ size_t tsdb_audit_largest_allocation(void);
 void tsdb_audit_fail_calloc(size_t, size_t);
 bool tsdb_audit_calloc_failed(void);
 void tsdb_audit_fail_read_at(size_t, bool);
+bool tsdb_audit_read_failed(void);
 #endif
 
 static timeseries_field_value_t make_value(timeseries_field_type_e type, int n) {
@@ -92,7 +93,7 @@ static uint32_t write_record(timeseries_db_t* db, const uint8_t* series, timeser
   timeseries_page_stream_writer_t writer = {0};
   TEST_ASSERT_TRUE(timeseries_page_stream_writer_init(db, &writer, 1, 4096));
   TEST_ASSERT_TRUE(timeseries_page_stream_writer_begin_series(&writer, series, type));
-  uint32_t data_offset = writer.col_hdr_offset;
+  uint32_t data_offset = writer.col_hdr_offset;  // from the start of the page
   for (int i = 0; i < 2; i++)
     TEST_ASSERT_TRUE(
         timeseries_page_stream_writer_write_timestamp(&writer, (overlap ? 1 : generation * 2 + 1) + i * 2));
@@ -103,7 +104,7 @@ static uint32_t write_record(timeseries_db_t* db, const uint8_t* series, timeser
   }
   TEST_ASSERT_TRUE(timeseries_page_stream_writer_end_series(&writer));
   TEST_ASSERT_TRUE(timeseries_page_stream_writer_finalize(&writer));
-  return data_offset;
+  return writer.base_offset + data_offset;  // the page gets its place when it is complete
 }
 
 static void overlap_test(timeseries_field_type_e type) {
@@ -226,9 +227,11 @@ TEST_CASE("sixth: decoder read failure preserves source pages", "[sixth][sixth_r
   }
   tsdb_audit_fail_read_at(offset, true);
   bool compacted = timeseries_compact_level_pages(db, 1, 2);
+  bool failed = tsdb_audit_read_failed();
   tsdb_audit_fail_read_at(0, false);
   size_t retained = stored_points(db, 1);
   cleanup(db);
+  TEST_ASSERT_TRUE_MESSAGE(failed, "no read started at the record");
   TEST_ASSERT_FALSE(compacted);
   TEST_ASSERT_EQUAL(8, retained);
 }

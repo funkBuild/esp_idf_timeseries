@@ -92,9 +92,11 @@ static size_t rs_level_pages(uint8_t level) {
  * the surviving points are exactly the inserted points at or after one
  * horizon, and that horizon is the same for every series. Every returned
  * point must also be an inserted one, with its own value. Returns failures;
- * *removed gets the number of points expired (all series).
+ * *removed gets the number of points expired (all series). A run that broke
+ * off has done some pages and others not: then the horizon of each series is
+ * its own (one_horizon false).
  */
-static int rs_check(const char* tag, size_t* removed) {
+static int rs_check_run(const char* tag, bool one_horizon, size_t* removed) {
   int bad = 0;
   *removed = 0;
   uint64_t* inserted = malloc((rs_count ? rs_count : 1) * sizeof(*inserted));
@@ -152,7 +154,7 @@ static int rs_check(const char* tag, size_t* removed) {
     printf("%s: ret.%s surviving=%zu removed=%zu oldest surviving k=%" PRId64 "\n", tag, rs_fields[f], surviving,
            removed_here, series_min_surviving == UINT64_MAX ? -1 : (int64_t)((series_min_surviving - RS_TS0) / RS_STEP));
   }
-  if (any_removed && min_surviving != UINT64_MAX && max_removed >= min_surviving) {
+  if (one_horizon && any_removed && min_surviving != UINT64_MAX && max_removed >= min_surviving) {
     if (bad++ < 6)
       printf("%s: FAIL no single horizon: a series lost ts=%" PRIu64 " while another kept ts=%" PRIu64 "\n", tag,
              max_removed, min_surviving);
@@ -160,6 +162,8 @@ static int rs_check(const char* tag, size_t* removed) {
   free(inserted);
   return bad;
 }
+
+static int rs_check(const char* tag, size_t* removed) { return rs_check_run(tag, true, removed); }
 
 /*
  * Build records of one series whose time ranges interleave within a level:
@@ -354,12 +358,15 @@ static int t_restart_between_runs(void) {
     return bad + 1;
   }
   uint64_t h1_after = rs_oldest();
+  // The first maintenance after a start merges level 0. Before the usage is
+  // measured, or the tenth is one of pages that are gone then.
+  bool settled = timeseries_compact_sync();
   bool e2 = rs_expire_tenth();
   bad += rs_check("R17 run 2", &removed);
   uint64_t h2 = rs_oldest();
   printf("R17: run 1 -> %d horizon k=%" PRIu64 "; after restart oldest k=%" PRIu64 "; run 2 -> %d horizon k=%" PRIu64 "\n",
          e1, (h1 - RS_TS0) / RS_STEP, (h1_after - RS_TS0) / RS_STEP, e2, (h2 - RS_TS0) / RS_STEP);
-  if (!e1 || !e2 || h1_after != h1 || h2 <= h1) {
+  if (!e1 || !settled || !e2 || h1_after != h1 || h2 <= h1 || h2 == UINT64_MAX) {
     printf("R17: FAIL restart changed the data or the next run did not advance the horizon\n");
     bad++;
   }
@@ -367,7 +374,9 @@ static int t_restart_between_runs(void) {
   return bad;
 }
 
-/* ---- R18: a trim that fails leaves every record intact ------------------- */
+/* ---- R18: a trim that fails ---------------------------------------------- */
+// The run ends there. What it did before stays done: only points older than its
+// horizon are gone, the oldest ones first. What the trim had written is given up.
 extern bool review_arm_fail_after_finalize(bool arm);
 static size_t rs_points(void) {
   const char* fn[1] = {"a"};
@@ -401,24 +410,28 @@ static int t_trim_failure(void) {
   bool fired = !review_arm_fail_after_finalize(false);
   size_t after = rs_points();
   uint32_t used_after = tsdb_pagecache_get_total_active_size(review_db());
-  size_t leaked = rs_placeholders();
+  size_t leaked = rs_placeholders(), gone = 0;
+  bad += rs_check_run("R18 failed run", false, &gone);
   printf("R18: run with a failing trim publication -> %d (want 0), injected=%d; points %zu -> %zu; used %" PRIu32
          " -> %" PRIu32 " B; reserved regions left=%zu\n", e1, fired, before, after, used_before, used_after, leaked);
   if (!fired) {
     printf("R18: FAIL the run trimmed nothing (no straddling record)\n");
     bad++;
-  } else if (e1 || after != before || used_after != used_before || leaked) {
-    printf("R18: FAIL a failed trim changed the data or leaked its output\n");
+  } else if (e1 || !after || after > before || used_after > used_before || leaked) {
+    printf("R18: FAIL a run with a failed trim said it was done, took everything or leaked its output\n");
     bad++;
   }
   timeseries_deinit();  // restart: the abandoned output must not come back
   if (!timeseries_init()) return bad + 1;
   size_t restarted = rs_points();
+  uint32_t used_restarted = tsdb_pagecache_get_total_active_size(review_db());
+  bool settled = timeseries_compact_sync();  // as in R17
   bool e2 = rs_expire_tenth();
   size_t removed = 0;
   bad += rs_check("R18 retry", &removed);
-  printf("R18: after restart points=%zu (want %zu); retry -> %d removed %zu\n", restarted, before, e2, removed);
-  if (restarted != before || !e2 || !removed) {
+  printf("R18: after restart points=%zu (want %zu), used %" PRIu32 " B; retry -> %d removed %zu, %zu points left\n",
+         restarted, after, used_restarted, e2, removed, rs_points());
+  if (restarted != after || used_restarted != used_after || !settled || !e2 || removed <= gone || !rs_points()) {
     printf("R18: FAIL the abandoned trim output survived a restart, or the retry failed\n");
     bad++;
   }

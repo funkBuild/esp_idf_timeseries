@@ -21,7 +21,10 @@ static size_t fail_write_prefix;
 static TaskHandle_t copy_measure_owner;
 static size_t copy_write_calls;
 esp_err_t __real_esp_partition_write(const esp_partition_t *,size_t,const void *,size_t);
+bool tsdb_test_power_write(const esp_partition_t *,size_t,const void *,size_t,esp_err_t *);  // timeseries_series_index_test.c
 esp_err_t __wrap_esp_partition_write(const esp_partition_t *p,size_t offset,const void *data,size_t length) {
+  esp_err_t power_result;
+  if(tsdb_test_power_write(p,offset,data,length,&power_result)) return power_result;
   if(copy_measure_owner==xTaskGetCurrentTaskHandle()) copy_write_calls++;
   if(write_owner==xTaskGetCurrentTaskHandle() && offset==fail_write_offset) {
     write_failed=true; write_owner=NULL;

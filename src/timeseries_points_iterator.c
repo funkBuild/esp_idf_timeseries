@@ -45,6 +45,21 @@ static bool decoder_fill_callback(void *context, uint8_t *buffer,
   return true;
 }
 
+/* init() decodes the timestamps of every record format into one array. */
+static uint64_t stored_time(const timeseries_points_iterator_t *iter, size_t i) {
+  if (iter->alp_ts) return (uint64_t)iter->alp_ts[i];
+  if (iter->gorilla_batch_ts) return (uint64_t)iter->gorilla_batch_ts[i];
+  return iter->ts_array[i];
+}
+
+/* Whether the points come in time order, each time once. */
+static bool in_time_order(const timeseries_points_iterator_t *iter) {
+  if (!iter->alp_ts && !iter->gorilla_batch_ts && !iter->ts_array) return true;
+  for (size_t i = (size_t)iter->current_idx + 1; i < iter->ts_count; i++)
+    if (stored_time(iter, i) <= stored_time(iter, i - 1)) return false;
+  return true;
+}
+
 /* --------------------------------------------------------------------------
  * timeseries_points_iterator_init(...)
  * --------------------------------------------------------------------------*/
@@ -353,7 +368,8 @@ static bool points_iterator_init_impl(
 
     // Use decoded timestamps to trim fixed-width columns before reading
     // values. Validate the ORIGINAL column length before narrowing it.
-    if ((start_ms || end_ms) && series_type != TIMESERIES_FIELD_TYPE_STRING) {
+    // Points out of time order are selected later (restore_time_order).
+    if ((start_ms || end_ms) && series_type != TIMESERIES_FIELD_TYPE_STRING && in_time_order(iter)) {
       uint32_t width;
       switch (series_type) {
         case TIMESERIES_FIELD_TYPE_INT:
@@ -492,13 +508,153 @@ fail:
   return false;
 }
 
+/* Whether stored point a comes before b: by time, then by age. */
+static bool point_before(const timeseries_points_iterator_t *iter, uint16_t a, uint16_t b) {
+  uint64_t ta = stored_time(iter, a), tb = stored_time(iter, b);
+  if (ta != tb) return ta < tb;
+  if (iter->revisions.values && iter->revisions.values[a] != iter->revisions.values[b])
+    return iter->revisions.values[a] < iter->revisions.values[b];
+  return a < b;
+}
+
+/* Heap sort of point indexes: bounded stack, no allocation. */
+static void sort_points(const timeseries_points_iterator_t *iter, uint16_t *order, size_t n) {
+  for (size_t left = n / 2, end = n; end > 1;) {
+    uint16_t item;
+    if (left) {
+      item = order[--left];
+    } else {
+      item = order[--end];
+      order[end] = order[0];
+    }
+    size_t root = left;
+    while (root < end / 2) {
+      size_t child = root * 2 + 1;
+      if (child + 1 < end && point_before(iter, order[child], order[child + 1])) child++;
+      if (!point_before(iter, item, order[child])) break;
+      order[root] = order[child];
+      root = child;
+    }
+    order[root] = item;
+  }
+}
+
+static size_t raw_value_width(timeseries_field_type_e type) {
+  return type == TIMESERIES_FIELD_TYPE_STRING ? sizeof(string_array_t)
+         : type == TIMESERIES_FIELD_TYPE_BOOL ? sizeof(bool)
+                                              : sizeof(int64_t);
+}
+
+/* Replace the points of a freshly initialised iterator by those in
+ * [start_ms, end_ms] in time order, each time once: the newest, which is the
+ * last stored one unless write revisions say otherwise. The values of every
+ * format can only be decoded one after the other, so this walks the record
+ * once; what stays allocated is the selected points alone. Only the first
+ * *readable points count. Fails with a lower *readable if the value of a
+ * selected one is damaged: then those behind it are as well. */
+static bool restore_time_order(timeseries_points_iterator_t *iter, uint64_t start_ms, uint64_t end_ms,
+                               size_t *readable) {
+  const size_t total = *readable < iter->ts_count ? *readable : iter->ts_count;
+  const timeseries_field_type_e type = iter->series_type;
+  const size_t width = raw_value_width(type);
+  uint16_t *order = malloc((total + 1) * sizeof(*order));  // selected points by time
+  uint16_t *place = calloc(total + 1, sizeof(*place));     // point -> position in the result + 1
+  uint64_t *times = NULL, *revisions = NULL;
+  uint8_t *values = NULL;
+  size_t n = 0, kept = 0, stop = 0;
+  bool ok = false;
+  if (!order || !place) goto done;
+  for (size_t i = 0; i < total; i++) {
+    uint64_t t = stored_time(iter, i);
+    if (t >= start_ms && (!end_ms || t <= end_ms)) order[n++] = (uint16_t)i;
+  }
+  sort_points(iter, order, n);
+  for (size_t k = 0; k < n; k++) {
+    if (k + 1 < n && stored_time(iter, order[k]) == stored_time(iter, order[k + 1])) continue;
+    order[kept] = order[k];
+    place[order[kept]] = (uint16_t)(kept + 1);
+    if ((size_t)order[kept] + 1 > stop) stop = (size_t)order[kept] + 1;
+    kept++;
+  }
+  if (!kept) {
+    iter->current_idx = iter->ts_count;  // no point in the range
+    ok = true;
+    goto done;
+  }
+  times = malloc(kept * sizeof(*times));
+  values = calloc(kept, width);
+  if (iter->revisions.values) revisions = malloc(kept * sizeof(*revisions));
+  if (!times || !values || (iter->revisions.values && !revisions)) goto done;
+  for (size_t k = 0; k < kept; k++) {
+    times[k] = stored_time(iter, order[k]);
+    if (revisions) revisions[k] = iter->revisions.values[order[k]];
+  }
+  for (size_t i = 0; i < stop; i++) {
+    uint64_t t;
+    timeseries_field_value_t v;
+    if (!timeseries_points_iterator_next_timestamp(iter, &t) || !timeseries_points_iterator_next_value(iter, &v)) {
+      if (!iter->out_of_memory) *readable = i;
+      goto done;
+    }
+    if (type == TIMESERIES_FIELD_TYPE_STRING) {
+      if (place[i]) {
+        string_array_t *s = &((string_array_t *)values)[place[i] - 1];
+        s->str = v.data.string_val.str;
+        s->length = (uint32_t)v.data.string_val.length;
+      } else {
+        free(v.data.string_val.str);
+      }
+    } else if (place[i]) {
+      if (type == TIMESERIES_FIELD_TYPE_BOOL) ((bool *)values)[place[i] - 1] = v.data.bool_val;
+      else memcpy(values + (place[i] - 1) * width, &v.data, width);
+    }
+  }
+  {
+    timeseries_points_iterator_t sorted = {
+        .db = iter->db,
+        .valid = true,
+        .ts_count = (uint16_t)kept,
+        .series_type = type,
+        .is_column_format = true,
+        .has_revision = iter->has_revision,
+        .revisions = {.value = iter->revisions.value, .values = revisions},
+        .ts_array = times,
+        .string_array_count = type == TIMESERIES_FIELD_TYPE_STRING ? (uint16_t)kept : 0,
+    };
+    sorted.float_array = (double *)values;  // the arrays of all types share this
+    timeseries_points_iterator_deinit(iter);
+    *iter = sorted;
+  }
+  times = revisions = NULL;
+  values = NULL;
+  ok = true;
+done:
+  if (values && type == TIMESERIES_FIELD_TYPE_STRING)
+    for (size_t k = 0; k < kept; k++) free(((string_array_t *)values)[k].str);
+  free(values);
+  free(revisions);
+  free(times);
+  free(place);
+  free(order);
+  return ok;
+}
+
 bool timeseries_points_iterator_init_range_with_revision(
     timeseries_db_t *db, uint32_t offset, uint32_t length, uint16_t count,
     timeseries_field_type_e type, uint8_t flags, timeseries_points_iterator_t *iter,
     uint64_t start_ms, uint64_t end_ms, const uint64_t *cached_revision) {
-  if (!points_iterator_init_impl(db, offset, length, count, type, flags, iter, start_ms, end_ms, cached_revision)) {
-    if (iter && db && db->partition) { free(iter->revisions.values); iter->revisions.values = NULL; }
-    return false;
+  for (size_t readable = count;;) {
+    if (!points_iterator_init_impl(db, offset, length, count, type, flags, iter, start_ms, end_ms, cached_revision)) {
+      if (iter && db && db->partition) { free(iter->revisions.values); iter->revisions.values = NULL; }
+      return false;
+    }
+    if (in_time_order(iter)) break;
+    const size_t before = readable;
+    if (restore_time_order(iter, start_ms, end_ms, &readable)) return true;
+    timeseries_points_iterator_deinit(iter);
+    if (readable == before) return false;
+    // Damaged: the points in front of the damage have to do, as in a record in
+    // order. Of a time that is there twice, the other one may be one of them.
   }
   if (start_ms || end_ms) timeseries_points_iterator_set_time_range(iter, start_ms, end_ms);
   return true;
@@ -758,6 +914,7 @@ bool timeseries_points_iterator_next_value(
       out_value->data.string_val.length = str_len;
     } else {
       ESP_LOGE(TAG, "Failed to decode next string at idx=%u", idx);
+      iter->out_of_memory = gorilla_decoder_out_of_memory(&iter->val_decoder);
       iter->valid = false;
       return false;
     }

@@ -77,7 +77,7 @@ bool tsdb_append_multiple_points(timeseries_db_t *db,
  *
  * - an L0 page (insert) leaves db->space.insert_reserve;
  * - any other region (compaction, metadata) leaves maintenance_reserve;
- * - a task that frees space (expiration, reserve_exempt_task) may use all.
+ * - a task that frees space (maintenance_exempt, clearing_exempt) may use all.
  *
  * Space is counted in free runs of at least TSDB_USABLE_RUN_MIN: smaller
  * holes rarely hold the pages maintenance writes. The count is a sum, not
@@ -90,13 +90,12 @@ bool tsdb_append_multiple_points(timeseries_db_t *db,
  * large as their sources), so it completes alongside inserts.
  *
  * Reserves alone cannot keep a full partition writable: free space
- * fragments until an expiration cannot place its trims. Dropping the oldest
- * page allocates nothing (tsdb_drop_oldest_page_held(),
- * timeseries_expiration.h): an expiration whose trims find no room drops
- * one first, and with db->space.drop_oldest an insert that finds no room
- * drops pages until an L0 page fits, while the background task clears the
- * oldest data before free space gets that low (tsdb_clear_space_held()).
- * Deleted records are reclaimed before any live data is cleared.
+ * fragments until an expiration cannot place its trims. Then it drops the pages
+ * written first instead, which needs next to no space (timeseries_clearing.c).
+ * With db->space.drop_oldest the background task does so before free space gets
+ * low (tsdb_clear_space_held()); deleted records are reclaimed before that. An
+ * insert that finds no room all the same drops such pages itself
+ * (tsdb_make_room()).
  */
 #define TSDB_USABLE_RUN_MIN (16 * 1024u)
 
@@ -106,10 +105,22 @@ void tsdb_space_config_default(timeseries_db_t *db);
 /* Usable free space now (free runs of at least TSDB_USABLE_RUN_MIN), also
  * stored in db->usable_free. Takes snapshot_mutex. */
 uint32_t tsdb_usable_free(timeseries_db_t *db);
-/* Whether a new L0 page would be granted now, leaving the insert reserve.
- * Waits (bounded) for space another operation may still read, as the
- * allocator does. */
-bool tsdb_l0_page_fits(timeseries_db_t *db);
+/* As tsdb_usable_free, but once the operations running now have ended: space
+ * that was given up and may still be read by one of them counts as free. For
+ * deciding how much data to clear. Not stored. */
+uint32_t tsdb_usable_free_after_readers(timeseries_db_t *db);
+/* Whether an insert would be granted a page now, an L0 page or a metadata
+ * page; with after_readers, once the operations running now have ended. */
+bool tsdb_insert_page_fits(timeseries_db_t *db, bool l0, bool after_readers);
+/* The operation in this epoch slot is an insert: it waits for space only in
+ * tsdb_make_room(), and in all, whatever the number of its fields, no longer than
+ * TSDB_INSERT_WAIT_MS. */
+void tsdb_insert_begin(timeseries_db_t *db, int slot);
+/* Makes room for a page an insert needs: drops the pages written first. Waits
+ * only for space that a running query may still read, or if a compaction reads
+ * the page whose turn it is. The caller holds no lock and no page offset. False
+ * if there is nothing to drop, the flash fails, or the wait is over. */
+bool tsdb_make_room(timeseries_db_t *db, bool l0);
 
 /**
  * @brief Reserve a blank region under the region_alloc_mutex.
@@ -132,10 +143,23 @@ bool tsdb_l0_page_fits(timeseries_db_t *db);
 bool tsdb_reserve_blank_region(timeseries_db_t *db, uint32_t min_size,
                                tsdb_page_cache_snapshot_t *batch_snapshot,
                                uint32_t *out_offset, uint32_t *out_size);
+/* Stores one point as an insert does, but does not make room for it. Caller holds
+ * flash_write_mutex. */
+bool tsdb_append_point_locked(timeseries_db_t *db, const unsigned char series_id[16], uint64_t timestamp,
+                              const timeseries_field_value_t *value);
+/* Forgets the used bytes of a page of level 0 that goes or is rewritten: it keeps
+ * its number then, and may come back to the same place later. Caller holds
+ * flash_write_mutex. */
+void tsdb_forget_l0_usage(timeseries_db_t *db, uint32_t offset);
 bool tsdb_finalize_reserved_region(timeseries_db_t *db, uint32_t offset,
                                    const timeseries_page_header_t *hdr,
                                    tsdb_page_cache_snapshot_t *batch_snapshot);
 void tsdb_release_reserved_region(timeseries_db_t *db, uint32_t offset,
                                   tsdb_page_cache_snapshot_t *batch_snapshot);
+/* The page header could not be written into a reserved region: it stays reserved
+ * until the next start, or it would be chosen for the next page again and count
+ * as free. If that happens too often, the region is not the reason: then it is
+ * released. */
+void tsdb_region_not_writable(timeseries_db_t *db, uint32_t offset, uint32_t size);
 
 #endif // TIMESERIES_DATA_H

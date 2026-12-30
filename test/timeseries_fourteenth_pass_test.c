@@ -40,6 +40,9 @@ BaseType_t __wrap_xTaskCreatePinnedToCore(TaskFunction_t task, const char *name,
     return result;
 }
 
+// No background task for the calling one (timeseries_clearing_test.c).
+void tsdb_test_fail_task_creation(bool fail) { fail_create_owner = fail ? xTaskGetCurrentTaskHandle() : NULL; }
+
 bool tsdb_audit_fourteenth_skip_delay(void) {
     if (fast_timeout && shutdown_owner == xTaskGetCurrentTaskHandle()) {
         ++timeout_delays;

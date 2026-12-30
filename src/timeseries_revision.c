@@ -1,6 +1,7 @@
 #include "timeseries_revision.h"
 #include "timeseries_iterator.h"
 #include "timeseries_data.h"
+#include "timeseries_record_order.h"
 #include "timeseries_repair.h"
 #include "esp_log.h"
 #include <inttypes.h>
@@ -210,9 +211,7 @@ static record_revision_t record_maximum(timeseries_db_t *db, timeseries_fielddat
   return any ? REVISION_FOUND : REVISION_NONE;
 }
 
-/* The iterator stopped with read_error: a malformed record (stored content)
- * or a flash read failure? Re-read the header it stopped at. */
-static bool stopped_at_malformed(timeseries_db_t *db, uint32_t page_offset, uint32_t page_size, uint32_t record) {
+bool tsdb_stopped_at_malformed(timeseries_db_t *db, uint32_t page_offset, uint32_t page_size, uint32_t record) {
   timeseries_field_data_header_t header;
   return record <= page_size && page_size - record >= sizeof(header) &&
          esp_partition_read(db->partition, page_offset + record, &header, sizeof(header)) == ESP_OK &&
@@ -234,6 +233,7 @@ bool tsdb_revision_recover(timeseries_db_t *db) {
   if (!timeseries_page_cache_iterator_init(db, &pages)) return false;
   uint8_t *buffer = NULL;
   uint64_t maximum = 0;
+  bool time_order_known = true;
   timeseries_page_header_t page;
   uint32_t offset, size;
   bool ok = true;
@@ -249,6 +249,7 @@ bool tsdb_revision_recover(timeseries_db_t *db) {
     bool unreadable = false;
     while (timeseries_fielddata_iterator_next(&fields, &header)) {
       if (!(header.flags & TSDB_FIELDDATA_FLAG_DELETED)) continue;
+      if (!tsdb_record_header_reliable(&header)) time_order_known = false;
       uint32_t data_offset = offset + fields.current_record_offset + sizeof(header);
       uint64_t revision = tsdb_legacy_revision(page.sequence_num, data_offset);
       if (!(header.flags & TSDB_FIELDDATA_FLAG_REVISION)) {
@@ -262,7 +263,7 @@ bool tsdb_revision_recover(timeseries_db_t *db) {
       if (revision > maximum) maximum = revision;
     }
     if (!unreadable && fields.read_error) {
-      if (stopped_at_malformed(db, offset, size, fields.current_record_offset))
+      if (tsdb_stopped_at_malformed(db, offset, size, fields.current_record_offset))
         ESP_LOGW(TAG, "Revision scan of page @0x%08" PRIx32 " stopped at malformed record +0x%" PRIx32, offset,
                  fields.current_record_offset);
       else
@@ -278,5 +279,8 @@ bool tsdb_revision_recover(timeseries_db_t *db) {
   free(buffer);
   timeseries_page_cache_iterator_deinit(&pages);
   if (ok) db->write_revision = maximum;
+  atomic_store(&db->time_order_known, ok && time_order_known);
+  atomic_store(&db->time_order_tried, false);
+  atomic_store(&db->time_order_failures, 0);
   return ok;
 }

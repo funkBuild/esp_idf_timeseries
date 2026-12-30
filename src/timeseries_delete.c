@@ -4,6 +4,7 @@
 #include "timeseries_internal.h"
 #include "timeseries_iterator.h"
 #include "timeseries_metadata.h"
+#include "timeseries_revision.h"
 #include "timeseries_string_list.h"
 
 #include "esp_log.h"
@@ -61,25 +62,37 @@ static bool tsdb_mark_series_deleted_in_page(timeseries_db_t* db, uint32_t page_
 
     (*deleted_count)++;
   }
+  if (fdata_iter.read_error &&
+      !tsdb_stopped_at_malformed(db, page_offset, page_size, fdata_iter.current_record_offset)) {
+    ESP_LOGE(TAG, "Failed to read page @0x%08X", (unsigned int)page_offset);
+    success = false;
+  }
 
   timeseries_fielddata_iterator_deinit(&fdata_iter);
   return success;
 }
 
+/* Deletes the series from the entries of one type: the types of series, the
+ * tags or the field lists. Adds the entries deleted or replaced on this page to
+ * *changed. */
 static bool tsdb_mark_metadata_deleted_in_page(timeseries_db_t* db, uint32_t page_offset, uint32_t page_size,
-                                               timeseries_series_id_list_t* series_to_delete) {
+                                               timeseries_series_id_list_t* series_to_delete,
+                                               timeseries_keytype_t key_type, size_t* changed) {
   timeseries_entity_iterator_t ent_iter;
   if (!timeseries_entity_iterator_init(db, page_offset, page_size, &ent_iter)) {
     ESP_LOGW(TAG, "Failed to init entity_iterator on metadata page @0x%08X", (unsigned int)page_offset);
     return false;
   }
+  // Read the page in a few blocks. Below, only the delete marker of an entry
+  // already passed is written to this page; replacements go to other pages.
+  (void)timeseries_entity_iterator_buffer(&ent_iter);
 
   bool success = true;
   timeseries_entry_header_t e_hdr;
 
   while (timeseries_entity_iterator_next(&ent_iter, &e_hdr)) {
     // Skip already-deleted entries
-    if (e_hdr.delete_marker != TIMESERIES_DELETE_MARKER_VALID) {
+    if (e_hdr.delete_marker != TIMESERIES_DELETE_MARKER_VALID || e_hdr.key_type != key_type) {
       continue;
     }
 
@@ -112,9 +125,8 @@ static bool tsdb_mark_metadata_deleted_in_page(timeseries_db_t* db, uint32_t pag
           break;
         }
         char key_buf[128];
-        if (e_hdr.key_len >= sizeof(key_buf)) {
+        if (e_hdr.key_len >= sizeof(key_buf)) {  // no lookup finds such an entry
           free(series_ids);
-          success = false;
           continue;
         }
         if (timeseries_entity_iterator_read_data(&ent_iter, &e_hdr, key_buf, series_ids)) {
@@ -146,6 +158,8 @@ static bool tsdb_mark_metadata_deleted_in_page(timeseries_db_t* db, uint32_t pag
                   series_ids, retained)) {
             ESP_LOGE(TAG, "Failed to replace shared metadata index '%s'", key_buf);
             success = false;
+          } else if (removed) {
+            (*changed)++;
           }
         } else {
           success = false;
@@ -166,13 +180,19 @@ static bool tsdb_mark_metadata_deleted_in_page(timeseries_db_t* db, uint32_t pag
         ESP_LOGE(TAG, "Failed to soft-delete metadata entry @0x%08X: %s",
                  (unsigned int)marker_addr, esp_err_to_name(err));
         success = false;
+      } else {
+        (*changed)++;
       }
     }
   }
 
+  if (ent_iter.read_error) success = false;
   timeseries_entity_iterator_deinit(&ent_iter);
   return success;
 }
+
+static bool tsdb_mark_metadata_deleted(timeseries_db_t* db, timeseries_series_id_list_t* series_to_delete,
+                                       timeseries_keytype_t key_type);
 
 bool tsdb_series_delete(timeseries_db_t* db, timeseries_series_id_list_t* series_to_delete) {
   if (!db || !series_to_delete) {
@@ -211,24 +231,48 @@ bool tsdb_series_delete(timeseries_db_t* db, timeseries_series_id_list_t* series
   }
   timeseries_page_cache_iterator_deinit(&page_iter);
 
+  // The metadata goes last: without it, points left would stay out of reach
+  // until an insert into the series showed them again. The types go first, as
+  // an insert takes a series with a type for one that is registered in full.
+  // The field lists go last of all: a delete finds the series by them, so one
+  // that failed can be repeated.
+  success = success && tsdb_mark_metadata_deleted(db, series_to_delete, TIMESERIES_KEYTYPE_FIELDINDEX) &&
+            tsdb_mark_metadata_deleted(db, series_to_delete, TIMESERIES_KEYTYPE_TAGINDEX) &&
+            tsdb_mark_metadata_deleted(db, series_to_delete, TIMESERIES_KEYTYPE_FIELDLISTINDEX);
+
+  int64_t end_time = esp_timer_get_time();
+  ESP_LOGI(TAG, "Deleted %zu series records in %.3f ms", deleted_count, (end_time - start_time) / 1000.0);
+
+  return success;
+}
+
+static bool tsdb_mark_metadata_deleted(timeseries_db_t* db, timeseries_series_id_list_t* series_to_delete,
+                                       timeseries_keytype_t key_type) {
+  bool success = true;
+  timeseries_page_cache_iterator_t page_iter;
+  timeseries_page_header_t hdr;
+  uint32_t page_offset = 0;
+  uint32_t page_size = 0;
   // Metadata pages. Replacing a shared index entry can relocate another
   // metadata page (tsdb_compact_metadata_page), which retires the offset this
   // page snapshot holds for it, so after any relocation the pass restarts from
   // a fresh snapshot. Re-processing a page is a no-op: its entries no longer
-  // reference the deleted series, so every restart follows real progress.
-  for (int pass = 0;; pass++) {
+  // reference the deleted series. How often pages relocate grows with the
+  // number of entries to replace, so only restarts without progress are bounded.
+  for (int idle_passes = 0;;) {
     if (!timeseries_page_cache_iterator_init(db, &page_iter)) {
       ESP_LOGE(TAG, "Failed to init page iterator");
       return false;
     }
     const uint32_t gen_before = db->metadata_page_gen;
     bool relocated = false;
+    size_t changed = 0;
     while (timeseries_page_cache_iterator_next(&page_iter, &hdr, &page_offset, &page_size)) {
       if (hdr.page_type != TIMESERIES_PAGE_TYPE_METADATA) {
         continue;
       }
       if (!tsdb_mark_metadata_deleted_in_page(db, page_offset, page_size,
-                                              series_to_delete)) {
+                                              series_to_delete, key_type, &changed)) {
         success = false;
       }
       if (db->metadata_page_gen != gen_before) {
@@ -240,16 +284,12 @@ bool tsdb_series_delete(timeseries_db_t* db, timeseries_series_id_list_t* series
     if (!relocated) {
       break;
     }
-    if (pass >= 16) {
+    if (changed == 0 && ++idle_passes >= 16) {
       ESP_LOGE(TAG, "Metadata pages kept relocating during series delete");
       success = false;
       break;
     }
   }
-
-  int64_t end_time = esp_timer_get_time();
-  ESP_LOGI(TAG, "Deleted %zu series records in %.3f ms", deleted_count, (end_time - start_time) / 1000.0);
-
   return success;
 }
 
@@ -275,9 +315,10 @@ bool timeseries_delete_by_measurement(timeseries_db_t* db, const char* measureme
   /*  1. Resolve measurement                                              */
   /* -------------------------------------------------------------------- */
   uint32_t measurement_id = 0;
-  if (!tsdb_find_measurement_id(db, measurement_name, &measurement_id)) {
+  tsdb_lookup_t found = tsdb_lookup_measurement_id(db, measurement_name, &measurement_id);
+  if (found != TSDB_LOOKUP_FOUND) {
     ESP_LOGW(TAG, "Measurement '%s' not found - nothing to delete", measurement_name);
-    ok = true; /* nothing to delete is not an error */
+    ok = found == TSDB_LOOKUP_ABSENT; /* nothing to delete is not an error */
     goto cleanup;
   }
 
@@ -336,17 +377,19 @@ bool timeseries_delete_by_measurement_and_field(timeseries_db_t* db, const char*
 
   /* 1. Resolve measurement */
   uint32_t measurement_id = 0;
-  if (!tsdb_find_measurement_id(db, measurement_name, &measurement_id)) {
+  tsdb_lookup_t found = tsdb_lookup_measurement_id(db, measurement_name, &measurement_id);
+  if (found != TSDB_LOOKUP_FOUND) {
     ESP_LOGW(TAG, "Measurement '%s' not found - nothing to delete", measurement_name);
-    ok = true;
+    ok = found == TSDB_LOOKUP_ABSENT;
     goto cleanup;
   }
 
   /* 2. Find series IDs for this specific field */
-  if (!tsdb_find_series_ids_for_field(db, measurement_id, field_name, &series_to_delete)) {
+  found = tsdb_lookup_series_ids_for_field(db, measurement_id, field_name, &series_to_delete);
+  if (found != TSDB_LOOKUP_FOUND) {
     ESP_LOGW(TAG, "No series found for field '%s' in measurement '%s' - nothing to delete",
              field_name, measurement_name);
-    ok = true;
+    ok = found == TSDB_LOOKUP_ABSENT;
     goto cleanup;
   }
 
@@ -366,12 +409,6 @@ bool timeseries_delete_by_measurement_and_field(timeseries_db_t* db, const char*
     ESP_LOGE(TAG, "Failed to delete series data for field '%s' in measurement '%s'",
              field_name, measurement_name);
     goto cleanup;
-  }
-
-  /* 4. Soft-delete the FIELDLISTINDEX entry from metadata */
-  if (!tsdb_soft_delete_fieldlistindex_entry(db, measurement_id, field_name)) {
-    ESP_LOGW(TAG, "Failed to remove FIELDLISTINDEX entry for field '%s' in measurement '%s' "
-             "(will be rebuilt on demand)", field_name, measurement_name);
   }
 
 cleanup:

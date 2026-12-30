@@ -21,6 +21,21 @@ extern "C" {
  */
 bool tsdb_load_pages_into_memory(timeseries_db_t *db);
 
+/* A lookup that could not read all of the metadata (flash read failure, out of
+ * memory) knows nothing about what it did not find. */
+typedef enum { TSDB_LOOKUP_FOUND, TSDB_LOOKUP_ABSENT, TSDB_LOOKUP_FAILED } tsdb_lookup_t;
+
+/**
+ * @brief The measurement ID of a name. A caller that acts on a missing
+ *        measurement (creates it, reports it as empty or deleted) must tell
+ *        ABSENT from FAILED.
+ */
+tsdb_lookup_t tsdb_lookup_measurement_id(timeseries_db_t *db, const char *measurement_name, uint32_t *out_id);
+
+/* The series IDs of a field, as tsdb_find_series_ids_for_field(). */
+tsdb_lookup_t tsdb_lookup_series_ids_for_field(timeseries_db_t *db, uint32_t measurement_id, const char *field_name,
+                                               timeseries_series_id_list_t *out_series_list);
+
 /**
  * @brief Look for an existing measurement ID for the given measurement name.
  *
@@ -46,7 +61,8 @@ bool tsdb_create_measurement_id(timeseries_db_t *db,
 
 
 /**
- * @brief Look up the existing field type for a given 16-byte series ID.
+ * @brief Look up the existing field type for a given 16-byte series ID. (Used
+ *        by tests; the firmware uses tsdb_lookup_series_type_status().)
  *
  * @param db        Pointer to the database context
  * @param series_id 16-byte series identifier
@@ -58,8 +74,8 @@ bool tsdb_lookup_series_type_in_metadata(timeseries_db_t *db,
                                          timeseries_field_type_e *out_type);
 
 /**
- * @brief Look up series type with cache (Phase 2 optimization)
- * @note Uses cache first, falls back to metadata scan. Caches result on miss.
+ * @brief As tsdb_lookup_series_type_status(), but an error counts as "no such
+ *        series". (Used by tests.)
  */
 bool tsdb_lookup_series_type_cached(timeseries_db_t *db,
                                      const unsigned char series_id[16],
@@ -77,6 +93,16 @@ typedef enum {
  */
 tsdb_series_type_status_t tsdb_lookup_series_type_status(timeseries_db_t *db, const unsigned char series_id[16],
                                                          timeseries_field_type_e *out_type);
+
+/**
+ * @brief The types of many series in one scan of the metadata.
+ *
+ * @param types  Out, one per ID: the type, or TSDB_NO_SERIES_TYPE if the series
+ *               has none (deleted).
+ * @return false if a part of the metadata could not be read, or out of memory.
+ */
+#define TSDB_NO_SERIES_TYPE 0xFF
+bool tsdb_lookup_series_types(timeseries_db_t *db, const timeseries_series_id_t *ids, size_t count, uint8_t *types);
 
 /**
  * @brief Store a (series_id -> type) entry in the series type cache only if
@@ -109,6 +135,14 @@ void tsdb_clear_type_cache(timeseries_db_t *db);
 bool tsdb_ensure_series_type_in_metadata(timeseries_db_t *db,
                                          const unsigned char series_id[16],
                                          timeseries_field_type_e field_type);
+
+/**
+ * @brief Whether the index can hold these tags and this field (NULL: only the
+ *        tags) of a measurement. Ask before anything is written: an insert that
+ *        is refused must not leave a part of a new series behind.
+ */
+bool tsdb_index_keys_fit(uint32_t measurement_id, const char **tag_keys, const char **tag_values, size_t num_tags,
+                         const char *field_name);
 
 /**
  * @brief Insert or update tag indexing for a given series ID. Each tag
@@ -153,11 +187,15 @@ bool tsdb_index_field_for_series(timeseries_db_t *db, uint32_t measurement_id,
  * @param out_series_list   A timeseries_series_id_list_t object to which
  *                          matching series IDs will be appended
  * @return true if one or more series IDs were found, false otherwise
+ *
+ * (Used by tests; queries use tsdb_collect_query_series().)
  */
 bool tsdb_find_series_ids_for_tag(timeseries_db_t *db, uint32_t measurement_id,
                                   const char *tag_key, const char *tag_value,
                                   timeseries_series_id_list_t *out_series_list);
 
+/* The same for a field. (Used by tests; the firmware uses
+ * tsdb_lookup_series_ids_for_field().) */
 bool tsdb_find_series_ids_for_field(
     timeseries_db_t *db, uint32_t measurement_id, const char *field_name,
     timeseries_series_id_list_t *out_series_list);
@@ -185,6 +223,17 @@ bool tsdb_list_fields_for_measurement(timeseries_db_t *db,
                                       timeseries_string_list_t *out_fields);
 
 bool timeseries_metadata_create_page(timeseries_db_t *db);
+
+/**
+ * @brief Give back the space of metadata pages without a live entry, keeping
+ *        at least one metadata page.
+ *
+ * Runs once at start-up. Earlier firmware added an empty page for every insert
+ * of a series it could not index, until the partition held little else. A page
+ * that cannot be read completely stays. Readable by earlier firmware: a page
+ * goes from active to obsolete, as after a metadata page compaction.
+ */
+void tsdb_release_empty_metadata_pages(timeseries_db_t *db);
 
 /**
  * @brief Scan all metadata entries to find the maximum measurement ID.
@@ -226,14 +275,6 @@ bool tsdb_replace_seriesid_list_entry(timeseries_db_t *db,
  */
 bool tsdb_remove_measurement_from_metadata(timeseries_db_t *db,
                                             const char *measurement_name);
-
-/**
- * @brief Soft-delete the FIELDLISTINDEX entry for a specific field
- *        within a measurement.
- */
-bool tsdb_soft_delete_fieldlistindex_entry(timeseries_db_t *db,
-                                            uint32_t measurement_id,
-                                            const char *field_name);
 
 /**
  * @brief Get all tag key-value pairs for a given measurement ID.

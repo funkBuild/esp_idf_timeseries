@@ -1,5 +1,5 @@
 /*
- * TSDB review 2026-09-23 (TSDB_REVIEW.md): deterministic phases R1-R12.
+ * TSDB review 2026-09-23 (TSDB_REVIEW.md): deterministic phases R1-R13, R25.
  * Interleaving tests park one task at a hook (linker --wrap) and let the main
  * task run a conflicting public-API operation, then check a user-visible
  * oracle. Fault tests inject one flash-write or allocation failure.
@@ -28,9 +28,10 @@
 extern timeseries_db_t* review_db(void);
 
 /* ---- gates --------------------------------------------------------------- */
-enum { G_STREAM_INIT, G_TYPE_LOOKUP, G_ENTITY_INIT, G_PCI_NEXT, G_FD_INIT, G_COUNT };
+enum { G_STREAM_INIT, G_WRITE_LOCK, G_TYPE_LOOKUP, G_ENTITY_INIT, G_ENTITY_DEINIT, G_FD_INIT, G_QUERY_RECORD, G_COUNT };
 typedef struct {
   atomic_bool armed;
+  atomic_int skip;  // passes before it parks
   TaskHandle_t _Atomic target;
   SemaphoreHandle_t hit, go;
 } gate_t;
@@ -45,16 +46,27 @@ static void gates_init(void) {
 static void gate_pass(int id) {
   if (!atomic_load(&g[id].armed)) return;
   if (xTaskGetCurrentTaskHandle() != atomic_load(&g[id].target)) return;
+  if (atomic_fetch_sub(&g[id].skip, 1) > 0) return;
   atomic_store(&g[id].armed, false);
   xSemaphoreGive(g[id].hit);
   xSemaphoreTake(g[id].go, portMAX_DELAY);
 }
-static void gate_arm(int id, TaskHandle_t t) {
+static void gate_arm_nth(int id, TaskHandle_t t, int nth) {
   atomic_store(&g[id].target, t);
+  atomic_store(&g[id].skip, nth);
   atomic_store(&g[id].armed, true);
 }
+static void gate_arm(int id, TaskHandle_t t) { gate_arm_nth(id, t, 0); }
 static bool gate_wait(int id, int ms) { return xSemaphoreTake(g[id].hit, pdMS_TO_TICKS(ms)) == pdTRUE; }
 static void gate_release(int id) { xSemaphoreGive(g[id].go); }
+// A phase that runs something against a parked task has nothing to test, and
+// would wait for ever, if that task holds the write lock.
+static bool write_lock_is_free(void) {
+  SemaphoreHandle_t lock = review_db()->flash_write_mutex;
+  if (xSemaphoreTake(lock, 0) != pdTRUE) return false;
+  xSemaphoreGive(lock);
+  return true;
+}
 
 bool __real_timeseries_page_stream_writer_init(timeseries_db_t* db, timeseries_page_stream_writer_t* w,
                                                uint8_t to_level, uint32_t prev);
@@ -63,12 +75,20 @@ bool __wrap_timeseries_page_stream_writer_init(timeseries_db_t* db, timeseries_p
   gate_pass(G_STREAM_INIT);
   return __real_timeseries_page_stream_writer_init(db, w, to_level, prev);
 }
-bool __real_tsdb_lookup_series_type_cached(timeseries_db_t* db, const unsigned char id[16],
-                                           timeseries_field_type_e* t);
-bool __wrap_tsdb_lookup_series_type_cached(timeseries_db_t* db, const unsigned char id[16],
-                                           timeseries_field_type_e* t) {
+// Before the lock: what was looked up without it can be out of date in a moment.
+void __real_tsdb_write_lock(timeseries_db_t* db);
+void __wrap_tsdb_write_lock(timeseries_db_t* db) {
+  gate_pass(G_WRITE_LOCK);
+  __real_tsdb_write_lock(db);
+}
+// The type is known, and nothing done with it yet.
+tsdb_series_type_status_t __real_tsdb_lookup_series_type_status(timeseries_db_t* db, const unsigned char id[16],
+                                                                timeseries_field_type_e* t);
+tsdb_series_type_status_t __wrap_tsdb_lookup_series_type_status(timeseries_db_t* db, const unsigned char id[16],
+                                                                timeseries_field_type_e* t) {
+  const tsdb_series_type_status_t status = __real_tsdb_lookup_series_type_status(db, id, t);
   gate_pass(G_TYPE_LOOKUP);
-  return __real_tsdb_lookup_series_type_cached(db, id, t);
+  return status;
 }
 bool __real_timeseries_entity_iterator_init(timeseries_db_t* db, uint32_t off, uint32_t sz,
                                             timeseries_entity_iterator_t* it);
@@ -77,31 +97,32 @@ bool __wrap_timeseries_entity_iterator_init(timeseries_db_t* db, uint32_t off, u
   gate_pass(G_ENTITY_INIT);
   return __real_timeseries_entity_iterator_init(db, off, sz, it);
 }
-static uint32_t s_parked_offset, s_parked_seq;
-// Data-page scans of the unlocked readers (timestamp range) open each page
-// with this; parking here means the reader holds its page list and is about
-// to read a page from it.
+// A page of the metadata has been read, and nothing done with it yet.
+void __real_timeseries_entity_iterator_deinit(timeseries_entity_iterator_t* it);
+void __wrap_timeseries_entity_iterator_deinit(timeseries_entity_iterator_t* it) {
+  __real_timeseries_entity_iterator_deinit(it);
+  gate_pass(G_ENTITY_DEINIT);
+}
+// The timestamp range opens each data page with this. It holds the write lock
+// for the whole scan.
 bool __real_timeseries_fielddata_iterator_init_with_buffer(timeseries_db_t* db, uint32_t off, uint32_t sz, uint8_t* b,
                                                            uint32_t cap, timeseries_fielddata_iterator_t* it);
 bool __wrap_timeseries_fielddata_iterator_init_with_buffer(timeseries_db_t* db, uint32_t off, uint32_t sz, uint8_t* b,
                                                            uint32_t cap, timeseries_fielddata_iterator_t* it) {
-  if (atomic_load(&g[G_FD_INIT].armed) && xTaskGetCurrentTaskHandle() == atomic_load(&g[G_FD_INIT].target))
-    s_parked_offset = off;
   gate_pass(G_FD_INIT);
   return __real_timeseries_fielddata_iterator_init_with_buffer(db, off, sz, b, cap, it);
 }
-bool __real_timeseries_page_cache_iterator_next(timeseries_page_cache_iterator_t* it, timeseries_page_header_t* h,
-                                                uint32_t* o, uint32_t* s);
-bool __wrap_timeseries_page_cache_iterator_next(timeseries_page_cache_iterator_t* it, timeseries_page_header_t* h,
-                                                uint32_t* o, uint32_t* s) {
-  bool r = __real_timeseries_page_cache_iterator_next(it, h, o, s);
-  // Park only once the caller holds a snapshot and is about to read a data page.
-  if (r && h && o && h->page_type == TIMESERIES_PAGE_TYPE_FIELD_DATA) {
-    if (atomic_load(&g[G_PCI_NEXT].armed) && xTaskGetCurrentTaskHandle() == atomic_load(&g[G_PCI_NEXT].target))
-      s_parked_offset = *o, s_parked_seq = h->sequence_num;
-    gate_pass(G_PCI_NEXT);
-  }
-  return r;
+// A query has seen that the page of its next record is still there, and is
+// about to read from it without a lock.
+static uint32_t s_parked_record;
+bool __real_tsdb_pagecache_same_page(timeseries_db_t* db, uint32_t at, uint32_t clock);
+bool __wrap_tsdb_pagecache_same_page(timeseries_db_t* db, uint32_t at, uint32_t clock) {
+  const bool same = __real_tsdb_pagecache_same_page(db, at, clock);
+  if (same && atomic_load(&g[G_QUERY_RECORD].armed) &&
+      xTaskGetCurrentTaskHandle() == atomic_load(&g[G_QUERY_RECORD].target))
+    s_parked_record = at;
+  if (same) gate_pass(G_QUERY_RECORD);
+  return same;
 }
 
 extern TaskHandle_t _Atomic review_fail_alloc_task;
@@ -170,11 +191,63 @@ static size_t count_points(const char* m, const char* f) {
   timeseries_query_free_result(&r);
   return n;
 }
+// Points and the sum of their values; 0 if the query fails.
+static uint32_t read_points(const char* m, const char* f, double* sum) {
+  const char* fn[1] = {f};
+  timeseries_query_t q = {.measurement_name = m, .field_names = fn, .num_fields = 1};
+  timeseries_query_result_t r;
+  memset(&r, 0, sizeof r);
+  *sum = 0;
+  uint32_t n = 0;
+  if (timeseries_query(&q, &r)) {
+    n = (uint32_t)r.num_points;
+    for (size_t i = 0; i < r.num_points; i++) *sum += r.columns[0].values[i].data.float_val;
+    timeseries_query_free_result(&r);
+  }
+  return n;
+}
 static void level_pages(uint32_t out[5]) {
   tsdb_usage_summary_t s;
   memset(&s, 0, sizeof s);
   timeseries_get_usage_summary(&s);
   for (int i = 0; i < 5; i++) out[i] = s.page_summaries[i].num_pages;
+}
+
+// Live records of a series that has no type in the metadata (any more). No
+// query reads them, a merge leaves them out, and an insert into a new series of
+// the same name brings them back.
+static unsigned records_without_type(void) {
+  timeseries_db_t* db = review_db();
+  timeseries_page_cache_iterator_t it;
+  unsigned n = 0;
+  if (!timeseries_page_cache_iterator_init(db, &it)) return 0;
+  timeseries_page_header_t h;
+  uint32_t o, s;
+  while (timeseries_page_cache_iterator_next(&it, &h, &o, &s)) {
+    timeseries_fielddata_iterator_t records;
+    timeseries_field_data_header_t r;
+    if (h.page_type != TIMESERIES_PAGE_TYPE_FIELD_DATA || !timeseries_fielddata_iterator_init(db, o, s, &records))
+      continue;
+    while (timeseries_fielddata_iterator_next(&records, &r)) {
+      timeseries_field_type_e type;
+      if ((r.flags & TSDB_FIELDDATA_FLAG_DELETED) &&  // bit cleared = deleted
+          __real_tsdb_lookup_series_type_status(db, r.series_id, &type) != TSDB_SERIES_TYPE_FOUND)
+        n++;
+    }
+    timeseries_fielddata_iterator_deinit(&records);
+  }
+  timeseries_page_cache_iterator_deinit(&it);
+  return n;
+}
+// Three more L0 pages with another series, as the normal (threshold 4) L0->L1
+// compaction needs. The caller keeps the auto-trigger from compacting.
+static void fill_l0_pages(void) {
+  for (int k = 0; k < 64; k++) {
+    uint32_t lv[5];
+    level_pages(lv);
+    if (lv[0] >= 4) break;
+    put("other", "f", F(k), 300);
+  }
 }
 
 /* ---- worker tasks -------------------------------------------------------- */
@@ -185,19 +258,25 @@ typedef struct {
   const char* m;
   const char* f;
   timeseries_field_value_t v;
+  size_t n;  // points to insert; 0: one
   uint64_t lo, hi;
   uint32_t cnt;
+  double sum;
 } job_t;
-enum { J_FORCE_COMPACT, J_INSERT, J_RANGE, J_LIST, J_DELETE, J_CLEAR };
+enum { J_COMPACT, J_INSERT, J_RANGE, J_QUERY, J_LIST, J_DELETE, J_CLEAR };
 static void worker(void* arg) {
   job_t* j = arg;
   xSemaphoreTake(j->start, portMAX_DELAY);
   switch (j->kind) {
-    case J_FORCE_COMPACT: j->result = timeseries_compact_force_sync(); break;
-    case J_INSERT: j->result = put(j->m, j->f, j->v, 1); break;
+    case J_COMPACT: j->result = timeseries_compact_sync(); break;
+    case J_INSERT: j->result = put(j->m, j->f, j->v, j->n ? j->n : 1); break;
     case J_DELETE: j->result = timeseries_delete_measurement(j->m); break;
     case J_CLEAR: j->result = timeseries_clear_all(); break;
     case J_RANGE: j->result = timeseries_get_timestamp_range(j->m, &j->lo, &j->hi, &j->cnt); break;
+    case J_QUERY:
+      j->cnt = read_points(j->m, j->f, &j->sum);
+      j->result = j->cnt > 0;
+      break;
     case J_LIST: {
       char** ms = NULL;
       size_t n = 0;
@@ -219,18 +298,39 @@ static TaskHandle_t spawn(job_t* j) {
   return h;
 }
 
+// Parks the job at the gate for the nth time it gets there. False if it ends
+// before that.
+static bool park(job_t* j, int gate, int nth) {
+  TaskHandle_t h = spawn(j);
+  gate_arm_nth(gate, h, nth);
+  xSemaphoreGive(j->start);
+  while (!gate_wait(gate, 10))
+    if (uxSemaphoreGetCount(j->done)) {
+      atomic_store(&g[gate].armed, false);
+      return false;
+    }
+  return true;
+}
+
 /* ---- R1: delete during an in-flight level compaction resurrects data ----- */
 static int t_delete_during_compaction(void) {
   int bad = 0;
+  timeseries_db_t* db = review_db();
   timeseries_clear_all();
+  // One level only: a merge of the next one would clear away what this one did.
+  atomic_store(&db->compaction_in_progress, true);
   if (!put("dr", "v", F(1.0), 200)) { printf("R1: FAIL setup insert\n"); return 1; }
+  fill_l0_pages();
+  atomic_store(&db->compaction_in_progress, false);
   printf("R1: before: points=%zu\n", count_points("dr", "v"));
-  job_t j = {.kind = J_FORCE_COMPACT};
-  TaskHandle_t h = spawn(&j);
-  gate_arm(G_STREAM_INIT, h);
-  xSemaphoreGive(j.start);
-  if (!gate_wait(G_STREAM_INIT, 20000)) { printf("R1: FAIL compaction did not reach the merge writer\n"); return 1; }
-  // Compaction has read every live record header of the L0 page and is about
+  job_t j = {.kind = J_COMPACT};
+  if (!park(&j, G_STREAM_INIT, 0)) { printf("R1: FAIL compaction did not reach the merge writer\n"); return 1; }
+  if (!write_lock_is_free()) {
+    printf("R1: FAIL the merge holds the write lock: nothing to race\n");
+    gate_release(G_STREAM_INIT);
+    return 1;
+  }
+  // Compaction has read every live record header of the L0 pages and is about
   // to write them into an L1 page. Delete the measurement now.
   // Delete from another task (a fixed library may make it wait for the
   // compaction); give it time to run, then let the compaction continue.
@@ -245,18 +345,14 @@ static int t_delete_during_compaction(void) {
          del_done_first);
   uint32_t lv[5];
   level_pages(lv);
-  printf("R1: compaction -> %d; pages L0=%" PRIu32 " L1=%" PRIu32 " L2=%" PRIu32 "\n", j.result, lv[0], lv[1], lv[2]);
-  // (a) A later compaction must still work: the deleted series has no type
-  // metadata any more, so records that survived the delete block the merge.
-  bool c2 = timeseries_compact_force_sync();
-  level_pages(lv);
-  printf("R1: next force compaction -> %d; pages L0=%" PRIu32 " L1=%" PRIu32 " L2=%" PRIu32 "\n", c2, lv[0], lv[1],
-         lv[2]);
-  if (!c2) {
-    printf("R1: FAIL compaction fails after a delete that raced a compaction\n");
+  const unsigned orphans = records_without_type();
+  printf("R1: compaction -> %d; pages L0=%" PRIu32 " L1=%" PRIu32 " L2=%" PRIu32 "; records without a type=%u\n",
+         j.result, lv[0], lv[1], lv[2], orphans);
+  if (!j.result || !d.result || !lv[1] || orphans) {
+    printf("R1: FAIL the merge wrote records of the deleted series, or one of the two failed\n");
     bad++;
   }
-  // (b) Re-creating the same series (same name/field -> same series id) must
+  // (a) Re-creating the same series (same name/field -> same series id) must
   // not bring the deleted points back.
   put("dr", "v", F(1000.0), 1);
   size_t n = count_points("dr", "v");
@@ -265,34 +361,123 @@ static int t_delete_during_compaction(void) {
     printf("R1: FAIL %zu deleted points resurrected\n", n - 1);
     bad++;
   }
-  return bad;
-}
-
-/* ---- R2: insert racing delete_measurement writes an orphan record -------- */
-static int t_insert_racing_delete(void) {
-  int bad = 0;
-  timeseries_clear_all();
-  if (!put("id", "v", F(1.0), 1)) { printf("R2: FAIL setup\n"); return 1; }  // series cache now holds id:v
-  job_t j = {.kind = J_INSERT, .m = "id", .f = "v", .v = F(2.0)};
-  TaskHandle_t h = spawn(&j);
-  gate_arm(G_TYPE_LOOKUP, h);
-  xSemaphoreGive(j.start);
-  if (!gate_wait(G_TYPE_LOOKUP, 20000)) { printf("R2: FAIL insert did not reach the type check\n"); return 1; }
-  bool del = timeseries_delete_measurement("id");
-  gate_release(G_TYPE_LOOKUP);
-  xSemaphoreTake(j.done, portMAX_DELAY);
-  printf("R2: delete -> %d, racing insert -> %d, points visible=%zu\n", del, j.result, count_points("id", "v"));
-  uint32_t lv[5];
-  bool c = timeseries_compact_force_sync();
-  level_pages(lv);
-  printf("R2: force compaction -> %d; pages L0=%" PRIu32 " L1=%" PRIu32 "\n", c, lv[0], lv[1]);
+  // (b) A later compaction must still work.
   bool c2 = timeseries_compact_force_sync();
-  printf("R2: force compaction again -> %d\n", c2);
-  if (!c || !c2) {
-    printf("R2: FAIL an insert that raced delete_measurement left a record compaction cannot merge\n");
+  n = count_points("dr", "v");
+  printf("R1: next force compaction -> %d; points=%zu (want 1)\n", c2, n);
+  if (!c2 || n != 1) {
+    printf("R1: FAIL compaction fails after a delete that raced a compaction\n");
     bad++;
   }
   return bad;
+}
+
+/* ---- R2: insert racing delete_measurement ------------------------------- */
+// An insert looks up the measurement, the series and its type without a lock
+// in between. A delete, and one that is followed by another insert, comes in
+// at each of these places in turn: before every lock the insert takes, after
+// every look at a type and after every look at a page of metadata. The insert
+// then counts as if it had come after the delete. No live record may be left
+// without a type, and none of another type than its series.
+typedef struct {
+  const char* what;
+  const char* field;  // "v" is known, another one is not
+  size_t points;
+  bool evicted;  // the type is not in the cache
+  bool again;    // the delete is followed by an insert of booleans
+} insert_race_t;
+
+// Points of a field, 0 if there is no such field. *others: not of this type.
+static size_t points_of_type(const char* m, const char* f, timeseries_field_type_e type, size_t* others) {
+  const char* fn[1] = {f};
+  timeseries_query_t q = {.measurement_name = m, .field_names = fn, .num_fields = 1};
+  timeseries_query_result_t r;
+  memset(&r, 0, sizeof r);
+  *others = 0;
+  if (!timeseries_query(&q, &r)) return 0;
+  const size_t n = r.num_points;
+  for (size_t i = 0; i < n; i++) *others += r.columns[0].values[i].type != type;
+  timeseries_query_free_result(&r);
+  return n;
+}
+static int race_insert(const insert_race_t* c, int gate, const char* where) {
+  int bad = 0;
+  unsigned raced = 0, locked = 0;
+  for (int nth = 0;; nth++) {
+    timeseries_clear_all();
+    bool ok = put("id", "v", F(1.0), 5);
+    if (c->evicted) tsdb_clear_type_cache(review_db());
+    job_t j = {.kind = J_INSERT, .m = "id", .f = c->field, .v = F(100.0), .n = c->points};
+    if (!park(&j, gate, nth)) break;
+    if (!write_lock_is_free()) {  // no delete gets in here
+      locked++;
+      gate_release(gate);
+      xSemaphoreTake(j.done, portMAX_DELAY);
+      continue;
+    }
+    raced++;
+    ok = timeseries_delete_measurement("id") && ok;
+    const timeseries_field_value_t yes = {.type = TIMESERIES_FIELD_TYPE_BOOL, .data.bool_val = true};
+    if (c->again) ok = put("id", c->field, yes, 3) && ok;
+    gate_release(gate);
+    xSemaphoreTake(j.done, portMAX_DELAY);
+    const unsigned orphans = records_without_type();
+    ok = timeseries_compact_force_sync() && ok;
+    size_t others, old = 0, none;
+    const size_t n = points_of_type("id", c->field, c->again ? TIMESERIES_FIELD_TYPE_BOOL : TIMESERIES_FIELD_TYPE_FLOAT,
+                                    &others);
+    if (strcmp(c->field, "v")) old = points_of_type("id", "v", TIMESERIES_FIELD_TYPE_FLOAT, &none);
+    if (!ok || j.result == c->again || n != (c->again ? 3 : c->points) || others || old || orphans) {
+      printf("R2: FAIL %s, delete %s no. %d: insert -> %d, %zu points (%zu of another type), %zu deleted ones back, "
+             "%u records without a type, rest %s\n", c->what, where, nth, j.result, n, others, old, orphans,
+             ok ? "ok" : "failed");
+      bad++;
+    }
+  }
+  printf("R2: %s, delete %s: %u places (and %u under the lock)\n", c->what, where, raced, locked);
+  // Metadata is only read if a type is not in the cache, or a series is new.
+  if (!raced && (gate != G_ENTITY_DEINIT || c->evicted)) {
+    printf("R2: FAIL %s, delete %s: no such place, nothing tested\n", c->what, where);
+    bad++;
+  }
+  return bad;
+}
+static int t_insert_racing_delete(void) {
+  static const insert_race_t cases[] = {{"known series", "v", 1, false, false},
+                                        {"known series, stored again as bool", "v", 1, false, true},
+                                        {"type not cached", "v", 1, true, false},
+                                        {"type not cached, stored again as bool", "v", 1, true, true},
+                                        {"new field", "w", 1, false, false},
+                                        {"new field, stored first as bool", "w", 1, false, true},
+                                        {"many points", "v", 1500, false, false},
+                                        {"many points, stored again as bool", "v", 1500, false, true}};
+  int bad = 0;
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+    bad += race_insert(&cases[i], G_WRITE_LOCK, "before lock");
+    bad += race_insert(&cases[i], G_TYPE_LOOKUP, "after look at a type");
+    bad += race_insert(&cases[i], G_ENTITY_DEINIT, "after page of metadata");
+  }
+  return bad;
+}
+
+/* ---- free space, taken by hand ------------------------------------------ */
+// Reserving a region erases it.
+static size_t fill_blank(uint32_t* held, size_t cap) {
+  size_t n = 0;
+  uint32_t o, sz;
+  while (n < cap && tsdb_reserve_blank_region(review_db(), 4096, NULL, &o, &sz)) held[n++] = o;
+  return n;
+}
+static uint32_t s_held[1024];
+// Whatever is free is erased, and free again after.
+static size_t erase_free_space(void) {
+  timeseries_db_t* db = review_db();
+  typeof(db->space) space = db->space;
+  memset(&db->space, 0, sizeof(db->space));
+  const size_t n = fill_blank(s_held, 1024);
+  for (size_t i = 0; i < n; i++) tsdb_release_reserved_region(db, s_held[i], NULL);
+  db->space = space;
+  return n;
 }
 
 /* ---- R3: unlocked type check reads a retired+reused metadata page -------- */
@@ -302,7 +487,7 @@ static uint32_t first_meta_page(void) {
   if (!timeseries_page_cache_iterator_init(review_db(), &it)) return found;
   timeseries_page_header_t h;
   uint32_t o, s;
-  while (__real_timeseries_page_cache_iterator_next(&it, &h, &o, &s))
+  while (timeseries_page_cache_iterator_next(&it, &h, &o, &s))
     if (h.page_type == TIMESERIES_PAGE_TYPE_METADATA && found == UINT32_MAX) found = o;
   timeseries_page_cache_iterator_deinit(&it);
   return found;
@@ -313,7 +498,7 @@ static int page_type_at(uint32_t off) {
   if (!timeseries_page_cache_iterator_init(review_db(), &it)) return t;
   timeseries_page_header_t h;
   uint32_t o, s;
-  while (__real_timeseries_page_cache_iterator_next(&it, &h, &o, &s))
+  while (timeseries_page_cache_iterator_next(&it, &h, &o, &s))
     if (o == off) t = h.page_type;
   timeseries_page_cache_iterator_deinit(&it);
   return t;
@@ -324,15 +509,10 @@ static bool page_at(uint32_t off, timeseries_page_header_t* out) {
   if (!timeseries_page_cache_iterator_init(review_db(), &it)) return f;
   timeseries_page_header_t h;
   uint32_t o, s;
-  while (__real_timeseries_page_cache_iterator_next(&it, &h, &o, &s))
+  while (timeseries_page_cache_iterator_next(&it, &h, &o, &s))
     if (o == off) f = true, *out = h;
   timeseries_page_cache_iterator_deinit(&it);
   return f;
-}
-static bool reused_as_l0(uint32_t off, uint32_t old_seq) {
-  timeseries_page_header_t h;
-  return page_at(off, &h) && h.page_type == TIMESERIES_PAGE_TYPE_FIELD_DATA && h.field_data_level == 0 &&
-         h.sequence_num != old_seq;
 }
 static unsigned s_churn_i;
 static void churn_metadata_until_moved(uint32_t gen0) {
@@ -367,15 +547,22 @@ static int t_type_check_reads_reused_page(void) {
   gate_arm(G_ENTITY_INIT, h);
   xSemaphoreGive(j.start);
   if (!gate_wait(G_ENTITY_INIT, 20000)) { printf("R3: FAIL insert did not scan metadata\n"); return 1; }
+  if (!write_lock_is_free()) {
+    printf("R3: FAIL the insert reads the metadata with the write lock: nothing to race\n");
+    gate_release(G_ENTITY_INIT);
+    return 1;
+  }
   // The inserting task holds the metadata page list {meta,...} and no lock.
   const uint32_t gen0 = db->metadata_page_gen;
   churn_metadata_until_moved(gen0);
   printf("R3: metadata page @0x%05" PRIx32 " gen %" PRIu32 "->%" PRIu32 ", type now at that offset=%d\n", meta, gen0,
          db->metadata_page_gen, page_type_at(meta));
-  // Reuse the retired region: new L0 pages go to the lowest blank region.
-  for (int k = 0; k < 64 && page_type_at(meta) != TIMESERIES_PAGE_TYPE_FIELD_DATA; k++) put("filler", "f", F(k), 400);
-  printf("R3: page type at 0x%05" PRIx32 " before resume=%d (field data=%d)\n", meta, page_type_at(meta),
-         TIMESERIES_PAGE_TYPE_FIELD_DATA);
+  const size_t erased = erase_free_space();
+  printf("R3: %zu free regions erased\n", erased);
+  if (page_type_at(meta) == TIMESERIES_PAGE_TYPE_METADATA) {
+    printf("R3: FAIL the metadata page did not go: nothing tested\n");
+    bad++;
+  }
   gate_release(G_ENTITY_INIT);
   xSemaphoreTake(j.done, portMAX_DELAY);
   printf("R3: BOOL insert into FLOAT series 'tb.v' -> %d (want 0: type is immutable)\n", j.result);
@@ -389,55 +576,54 @@ static int t_type_check_reads_reused_page(void) {
   return bad;
 }
 
-/* ---- R4: unlocked timestamp range reads a retired+reused data page ------ */
-static int t_range_reads_reused_page(void) {
+/* ---- R4: a page goes, and its place is wanted, while a query reads it ---- */
+static bool page_with(uint32_t record, uint32_t* off, timeseries_page_header_t* out) {
+  timeseries_page_cache_iterator_t it;
+  bool f = false;
+  if (!timeseries_page_cache_iterator_init(review_db(), &it)) return f;
+  timeseries_page_header_t h;
+  uint32_t o, s;
+  while (timeseries_page_cache_iterator_next(&it, &h, &o, &s))
+    if (record >= o && record - o < s) f = true, *off = o, *out = h;
+  timeseries_page_cache_iterator_deinit(&it);
+  return f;
+}
+static int t_query_reads_page_that_goes(void) {
   int bad = 0;
+  timeseries_db_t* db = review_db();
   timeseries_clear_all();
   // Keep the auto-trigger from compacting while the scene is set up.
-  atomic_store(&review_db()->compaction_in_progress, true);
+  atomic_store(&db->compaction_in_progress, true);
   put("tr", "v", F(1.0), 50);
-  // Three more L0 pages so the normal (threshold 4) L0->L1 compaction runs.
-  for (int k = 0; k < 64; k++) {
-    uint32_t lv0[5];
-    level_pages(lv0);
-    if (lv0[0] >= 4) break;
-    put("other", "f", F(k), 300);
+  fill_l0_pages();
+  double sum0;
+  const uint32_t n0 = read_points("tr", "v", &sum0);
+  job_t j = {.kind = J_QUERY, .m = "tr", .f = "v"};
+  if (!park(&j, G_QUERY_RECORD, 0)) { printf("R4: FAIL the query did not read a record\n"); return 1; }
+  if (!write_lock_is_free()) {
+    printf("R4: FAIL the query reads with the write lock: nothing to race\n");
+    gate_release(G_QUERY_RECORD);
+    return 1;
   }
-  uint64_t lo0 = 0, hi0 = 0;
-  uint32_t c0 = 0;
-  timeseries_get_timestamp_range("tr", &lo0, &hi0, &c0);
-  job_t j = {.kind = J_RANGE, .m = "tr"};
-  TaskHandle_t h = spawn(&j);
-  gate_arm(G_FD_INIT, h);
-  xSemaphoreGive(j.start);
-  if (!gate_wait(G_FD_INIT, 20000)) { printf("R4: FAIL reader did not scan pages\n"); return 1; }
-  {
-    timeseries_page_header_t ph;
-    s_parked_seq = page_at(s_parked_offset, &ph) ? ph.sequence_num : 0;
-  }
-  // Reader holds a page-cache snapshot naming the L0 page. Compact it away and
-  // let new L0 pages take the region.
-  atomic_store(&review_db()->compaction_in_progress, false);
-  bool cc = timeseries_compact_sync();
-  {
-    timeseries_page_header_t ph;
-    bool f = page_at(s_parked_offset, &ph);
-    printf("R4: after compaction page@parked: present=%d type=%u level=%u seq=%" PRIu32 "\n", f, ph.page_type,
-           ph.field_data_level, ph.sequence_num);
-  }
-  int k = 0;
-  for (; k < 64 && !reused_as_l0(s_parked_offset, s_parked_seq); k++) put("other", "f", F(k), 300);
-  printf("R4: reader parked on page @0x%05" PRIx32 " seq %" PRIu32 "; reused as a new L0 page=%d after %d inserts\n",
-         s_parked_offset, s_parked_seq, reused_as_l0(s_parked_offset, s_parked_seq), k);
-  uint32_t lv[5];
-  level_pages(lv);
-  printf("R4: compaction -> %d, pages L0=%" PRIu32 " L1=%" PRIu32 " L2=%" PRIu32 "\n", cc, lv[0], lv[1], lv[2]);
-  gate_release(G_FD_INIT);
+  uint32_t offset = 0;
+  timeseries_page_header_t before = {0}, now;
+  bool ok = page_with(s_parked_record, &offset, &before);
+  // The page is compacted away. Then all space that is free gets erased.
+  atomic_store(&db->compaction_in_progress, false);
+  ok = timeseries_compact_sync() && ok;
+  const bool gone = !page_at(offset, &now) || now.sequence_num != before.sequence_num;
+  const size_t erased = erase_free_space();
+  gate_release(G_QUERY_RECORD);
   xSemaphoreTake(j.done, portMAX_DELAY);
-  printf("R4: range before: ok count=%" PRIu32 " [%" PRIu64 ",%" PRIu64 "]; racing: ok=%d count=%" PRIu32 "\n", c0,
-         lo0, hi0, j.result, j.cnt);
-  if (!j.result || j.cnt != c0) {
-    printf("R4: FAIL timestamp range answered from a reused page (no lock pins flash regions)\n");
+  printf("R4: query parked on a record @0x%05" PRIx32 " of page @0x%05" PRIx32 "; page gone=%d, %zu free regions "
+         "erased; points %" PRIu32 " -> %" PRIu32 ", sum %.0f -> %.0f\n", s_parked_record, offset, gone, erased, n0,
+         j.cnt, sum0, j.sum);
+  if (!ok || !gone) {
+    printf("R4: FAIL the page did not go: nothing tested\n");
+    bad++;
+  }
+  if (j.cnt != n0 || j.sum != sum0) {
+    printf("R4: FAIL the place of a page was used again under a query that reads it\n");
     bad++;
   }
   return bad;
@@ -488,6 +674,7 @@ static int t_compaction_oom_after_output(void) {
   size_t n0 = count_points("oom", "v");
   atomic_store(&s_fail_after_finalize, true);
   bool c = timeseries_compact_force_sync();
+  const bool injected = !atomic_load(&s_fail_after_finalize) && !atomic_load(&review_fail_alloc_task);
   atomic_store(&s_fail_after_finalize, false);
   atomic_store(&review_fail_alloc_task, (TaskHandle_t)NULL);
   size_t n1 = count_points("oom", "v");
@@ -507,6 +694,10 @@ static int t_compaction_oom_after_output(void) {
     bad++;
   }
   printf("R6: points before=%zu, compaction(with one OOM)->%d, after=%zu, after restart=%zu\n", n0, c, n1, n2);
+  if (!injected || c) {
+    printf("R6: FAIL no allocation failed after the output was written: nothing tested\n");
+    bad++;
+  }
   if (n2 != n0) {
     printf("R6: FAIL a failed compaction left its output page ACTIVE on flash (%zu duplicate points after restart)\n",
            n2 - n0);
@@ -552,30 +743,51 @@ static int t_metadata_page_cap(void) {
   return bad;
 }
 
-/* ---- R8: a failed L0 page creation leaks its reserved region ------------- */
+/* ---- R8: a region that cannot be written ------------------------------- */
+// The header of a new L0 page cannot be written: the points go to another one.
+// The region would be chosen again and again, so it stays reserved until the
+// next start, but not more than 32 KiB (8 sectors) in all.
 static unsigned placeholder_pages(void) {
   timeseries_page_cache_iterator_t it;
   unsigned n = 0;
   if (!timeseries_page_cache_iterator_init(review_db(), &it)) return 0;
   timeseries_page_header_t h;
   uint32_t o, s;
-  while (__real_timeseries_page_cache_iterator_next(&it, &h, &o, &s))
+  while (timeseries_page_cache_iterator_next(&it, &h, &o, &s))
     if (h.page_type == 0xFF) n++;
   timeseries_page_cache_iterator_deinit(&it);
   return n;
 }
-static int t_l0_create_failure_leak(void) {
+static int t_l0_header_write_fails(void) {
+  enum { FAILURES = 12, MOST = 8 * 4096 / TIMESERIES_FIELD_DATA_PAGE_SIZE };
   int bad = 0;
   timeseries_clear_all();
   put("lk", "v", F(1.0), 1);  // metadata, caches and the first L0 page exist
-  // The next 20-byte write by this task is the new L0 page header.
-  fail_next_write(sizeof(timeseries_page_header_t), UINT32_MAX);
-  bool ok = put("lk", "v", F(2.0), 1500);  // needs new L0 pages
-  atomic_store(&review_fail_write_task, (TaskHandle_t)NULL);
-  unsigned leaked = placeholder_pages();
-  printf("R8: insert with one failed L0 header write -> %d; reserved-but-unused regions left=%u (want 0)\n", ok, leaked);
-  if (leaked) {
-    printf("R8: FAIL create_level0_field_page leaked its reservation\n");
+  unsigned injected = 0, stored = 0, first = 0, most = 0;
+  for (int k = 0; k < FAILURES; k++) {
+    // The next 20-byte write by this task is the new L0 page header.
+    fail_next_write(sizeof(timeseries_page_header_t), UINT32_MAX);
+    stored += put("lk", "v", F(2.0), 1500);  // needs new L0 pages
+    injected += !atomic_load(&review_fail_write_task);
+    atomic_store(&review_fail_write_task, (TaskHandle_t)NULL);
+    const unsigned held = placeholder_pages();
+    if (!k) first = held;
+    if (held > most) most = held;
+  }
+  const size_t n = count_points("lk", "v");
+  timeseries_deinit();
+  if (!timeseries_init()) { printf("R8: FAIL re-init\n"); return 1; }
+  const unsigned after = placeholder_pages();
+  const size_t n_after = count_points("lk", "v");
+  printf("R8: %u failed L0 header writes, %u of %d inserts stored, %zu points; regions set aside %u, then at most %u "
+         "(limit %d), after restart %u, points %zu\n",
+         injected, stored, FAILURES, n, first, most, MOST, after, n_after);
+  if (injected != FAILURES || stored != FAILURES || n != 1 + 1500 * FAILURES || n_after != n) {
+    printf("R8: FAIL points were lost when the header of a page could not be written\n");
+    bad++;
+  }
+  if (first > 1 || most > MOST || after) {
+    printf("R8: FAIL more than the failed region, more than the limit, or for longer than until a restart\n");
     bad++;
   }
   return bad;
@@ -588,7 +800,7 @@ static unsigned live_measurement_entries(const char* name) {
   if (!timeseries_page_cache_iterator_init(review_db(), &it)) return 0;
   timeseries_page_header_t h;
   uint32_t o, s;
-  while (__real_timeseries_page_cache_iterator_next(&it, &h, &o, &s)) {
+  while (timeseries_page_cache_iterator_next(&it, &h, &o, &s)) {
     if (h.page_type != TIMESERIES_PAGE_TYPE_METADATA) continue;
     timeseries_entity_iterator_t e;
     if (!__real_timeseries_entity_iterator_init(review_db(), o, TIMESERIES_METADATA_PAGE_SIZE, &e)) continue;
@@ -635,12 +847,6 @@ static int t_metadata_fallback_duplicate(void) {
 }
 
 /* ---- R11: near-full partition, free space only in pinned retired regions - */
-static size_t fill_blank(uint32_t* held, size_t cap) {
-  size_t n = 0;
-  uint32_t o, sz;
-  while (n < cap && tsdb_reserve_blank_region(review_db(), 4096, NULL, &o, &sz)) held[n++] = o;
-  return n;
-}
 static int t_near_full_with_reader(void) {
   int bad = 0;
   timeseries_db_t* db = review_db();
@@ -663,26 +869,28 @@ static int t_near_full_with_reader(void) {
     timeseries_page_header_t h;
     uint32_t o, s2;
     timeseries_page_cache_iterator_init(db, &it);
-    while (__real_timeseries_page_cache_iterator_next(&it, &h, &o, &s2))
+    while (timeseries_page_cache_iterator_next(&it, &h, &o, &s2))
       if (h.page_type == TIMESERIES_PAGE_TYPE_FIELD_DATA && h.field_data_level == 0 && nl0 < 8) l0[nl0++] = o;
     timeseries_page_cache_iterator_deinit(&it);
   }
   // Take every blank region, then give back 64 KiB for the compaction output.
-  static uint32_t held[1024];
+  uint32_t* const held = s_held;
   size_t nheld = fill_blank(held, 1024);
   for (size_t i = 0, run = 0; i < nheld && run < 16; i++) {
     tsdb_release_reserved_region(db, held[i], NULL);
     held[i] = UINT32_MAX;
     run++;
   }
-  // A reader holds a snapshot naming the L0 pages.
-  job_t j = {.kind = J_RANGE, .m = "nf"};
-  TaskHandle_t h = spawn(&j);
-  gate_arm(G_FD_INIT, h);
-  xSemaphoreGive(j.start);
-  if (!gate_wait(G_FD_INIT, 20000)) {
-    printf("R11: FAIL reader did not scan pages\n");
+  // A query is about to read from one of the L0 pages.
+  double sum0;
+  const uint32_t n0 = read_points("nf", "v", &sum0);
+  job_t j = {.kind = J_QUERY, .m = "nf", .f = "v"};
+  const bool parked = park(&j, G_QUERY_RECORD, 0);
+  if (!parked || !write_lock_is_free()) {
+    printf("R11: FAIL the query did not read a record, or does so with the write lock: nothing to race\n");
+    if (parked) gate_release(G_QUERY_RECORD);
     db->space = space;
+    atomic_store(&db->compaction_in_progress, false);
     return 1;
   }
   atomic_store(&db->compaction_in_progress, false);
@@ -702,14 +910,22 @@ static int t_near_full_with_reader(void) {
   job_t ins = {.kind = J_INSERT, .m = "nf2", .f = "v", .v = F(7.0)};
   spawn(&ins);
   xSemaphoreGive(ins.start);
-  vTaskDelay(pdMS_TO_TICKS(300));
-  gate_release(G_FD_INIT);
+  const bool waited = xSemaphoreTake(ins.done, pdMS_TO_TICKS(300)) != pdTRUE;
+  gate_release(G_QUERY_RECORD);
   xSemaphoreTake(j.done, portMAX_DELAY);
-  xSemaphoreTake(ins.done, portMAX_DELAY);
-  printf("R11: L0 pages=%zu compaction -> %d; insert needing a page while a reader held the only free space -> %d (want 1)\n",
-         nl0, c, ins.result);
-  if (!c || !ins.result) {
-    printf("R11: FAIL insert failed although retired space became reusable when the reader finished\n");
+  if (waited) xSemaphoreTake(ins.done, portMAX_DELAY);
+  printf("R11: L0 pages=%zu compaction -> %d; insert needing a page while a query held the only free space: waited=%d "
+         "-> %d (want 1); the query read %" PRIu32 " of %" PRIu32 " points\n", nl0, c, waited, ins.result, j.cnt, n0);
+  if (!c || !waited) {
+    printf("R11: FAIL the insert did not have to wait: nothing tested, or the space of the query was taken\n");
+    bad++;
+  }
+  if (!ins.result) {
+    printf("R11: FAIL insert failed although retired space became reusable when the query had read\n");
+    bad++;
+  }
+  if (j.cnt != n0 || j.sum != sum0) {
+    printf("R11: FAIL the query read from a page that was used again\n");
     bad++;
   }
   for (size_t i = 0; i < nheld; i++)
@@ -719,32 +935,36 @@ static int t_near_full_with_reader(void) {
 }
 
 /* ---- R13: clear_all erases pages a reader is still reading ------------- */
-static int t_clear_all_under_reader(void) {
+// A query reads without a lock, a timestamp range holds the write lock.
+static int clear_all_under(int kind, int gate, const char* reader) {
   int bad = 0;
   timeseries_clear_all();
   put("cr", "v", F(1.0), 50);
-  uint64_t lo, hi;
-  uint32_t c0 = 0;
-  timeseries_get_timestamp_range("cr", &lo, &hi, &c0);
-  job_t j = {.kind = J_RANGE, .m = "cr"};
-  TaskHandle_t h = spawn(&j);
-  gate_arm(G_FD_INIT, h);
-  xSemaphoreGive(j.start);
-  if (!gate_wait(G_FD_INIT, 20000)) { printf("R13: FAIL reader did not scan pages\n"); return 1; }
+  double sum0;
+  const uint32_t n0 = read_points("cr", "v", &sum0);
+  job_t j = {.kind = kind, .m = "cr", .f = "v"};
+  if (!park(&j, gate, 0)) { printf("R13: FAIL the %s did not read a page\n", reader); return 1; }
+  if (kind == J_QUERY && !write_lock_is_free()) {
+    printf("R13: FAIL the query reads with the write lock: nothing to race\n");
+    bad++;
+  }
   job_t c = {.kind = J_CLEAR};
   spawn(&c);
   xSemaphoreGive(c.start);
   bool cleared_under_reader = xSemaphoreTake(c.done, pdMS_TO_TICKS(300)) == pdTRUE;
-  gate_release(G_FD_INIT);
+  gate_release(gate);
   xSemaphoreTake(j.done, portMAX_DELAY);
   if (!cleared_under_reader) xSemaphoreTake(c.done, portMAX_DELAY);
-  printf("R13: clear_all finished while a reader was active=%d; reader count=%" PRIu32 " (want %" PRIu32
-         "); clear_all -> %d\n", cleared_under_reader, j.cnt, c0, c.result);
-  if (j.cnt != c0 || !c.result) {
-    printf("R13: FAIL clear_all erased pages an active reader was reading\n");
+  printf("R13: clear_all finished while a %s was active=%d; reader count=%" PRIu32 " (want %" PRIu32
+         "); clear_all -> %d\n", reader, cleared_under_reader, j.cnt, n0, c.result);
+  if (j.cnt != n0 || (kind == J_QUERY && j.sum != sum0) || !c.result) {
+    printf("R13: FAIL clear_all erased pages an active %s was reading\n", reader);
     bad++;
   }
   return bad;
+}
+static int t_clear_all_under_reader(void) {
+  return clear_all_under(J_QUERY, G_QUERY_RECORD, "query") + clear_all_under(J_RANGE, G_FD_INIT, "timestamp range");
 }
 
 /* ---- R12: a record whose series has no metadata blocks compaction -------- */
@@ -771,6 +991,56 @@ static int t_orphan_record_blocks_compaction(void) {
   return bad;
 }
 
+/* ---- R25: a page that goes while a merge runs stays gone ---------------- */
+// The merge publishes its pages at the end. Meanwhile inserts have compacted a
+// page of metadata: if the merge brings the old one back, it is listed again
+// while its place is free for others.
+static int t_page_goes_beside_merge(void) {
+  int bad = 0;
+  timeseries_db_t* db = review_db();
+  timeseries_clear_all();
+  atomic_store(&db->compaction_in_progress, true);  // no auto-compaction while the scene is set
+  put("mg", "v", F(1.0), 200);
+  fill_l0_pages();
+  atomic_store(&db->compaction_in_progress, false);
+  const uint32_t meta = first_meta_page(), gen0 = db->metadata_page_gen;
+  job_t j = {.kind = J_COMPACT};
+  if (!park(&j, G_STREAM_INIT, 0)) { printf("R25: FAIL compaction did not reach the merge writer\n"); return 1; }
+  if (!write_lock_is_free()) {
+    printf("R25: FAIL the merge holds the write lock: nothing to race\n");
+    gate_release(G_STREAM_INIT);
+    return 1;
+  }
+  churn_metadata_until_moved(gen0);
+  const bool moved = db->metadata_page_gen != gen0 && page_type_at(meta) == -1;
+  gate_release(G_STREAM_INIT);
+  xSemaphoreTake(j.done, portMAX_DELAY);
+  unsigned pages = 0, wrong = 0;
+  timeseries_page_cache_iterator_t it;
+  if (timeseries_page_cache_iterator_init(db, &it)) {
+    timeseries_page_header_t listed, h;
+    uint32_t o, s;
+    while (timeseries_page_cache_iterator_next(&it, &listed, &o, &s)) {
+      pages++;
+      wrong += esp_partition_read(db->partition, o, &h, sizeof h) != ESP_OK || h.magic_number != TIMESERIES_MAGIC_NUM ||
+               h.page_state != TIMESERIES_PAGE_STATE_ACTIVE || h.sequence_num != listed.sequence_num;
+    }
+    timeseries_page_cache_iterator_deinit(&it);
+  }
+  const size_t n = count_points("mg", "v");
+  printf("R25: metadata page @0x%05" PRIx32 " gone during the merge=%d; merge -> %d; %u pages listed, %u of them not "
+         "active on the flash; points=%zu (want 200)\n", meta, moved, j.result, pages, wrong, n);
+  if (!moved || !j.result) {
+    printf("R25: FAIL no page went, or the merge failed: nothing tested\n");
+    bad++;
+  }
+  if (!pages || wrong || n != 200) {
+    printf("R25: FAIL the merge listed a page again that had gone\n");
+    bad++;
+  }
+  return bad;
+}
+
 /* R10, not a phase. Unlocked readers can observe an append in progress (the
  * device flash driver programs <=256-byte pages and releases its lock between
  * them). Record headers end with series_id, so a torn record header never
@@ -787,15 +1057,16 @@ int review_main(const char* which) {
   } t[] = {{"R1", t_delete_during_compaction},
            {"R2", t_insert_racing_delete},
            {"R3", t_type_check_reads_reused_page},
-           {"R4", t_range_reads_reused_page},
+           {"R4", t_query_reads_page_that_goes},
            {"R5", t_reinit_stale_metadata_cache},
            {"R6", t_compaction_oom_after_output},
            {"R7", t_metadata_page_cap},
-           {"R8", t_l0_create_failure_leak},
+           {"R8", t_l0_header_write_fails},
            {"R9", t_metadata_fallback_duplicate},
            {"R11", t_near_full_with_reader},
            {"R12", t_orphan_record_blocks_compaction},
-           {"R13", t_clear_all_under_reader}};
+           {"R13", t_clear_all_under_reader},
+           {"R25", t_page_goes_beside_merge}};
   int bad = 0;
   for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
     if (strcmp(which, "all") && strcmp(which, t[i].name)) continue;

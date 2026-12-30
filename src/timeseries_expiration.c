@@ -1,12 +1,14 @@
 #include "timeseries_epoch.h"
 #include "timeseries_expiration.h"
+#include "timeseries_record_order.h"
+#include "timeseries_revision.h"
 
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 
-#include "timeseries_compaction.h"        // timeseries_compact_page_list(), tsdb_publish_rewrite_locked()
-#include "timeseries_compaction_merge.h"  // tsdb_trim_stream_records()
+#include "timeseries_compaction.h"        // timeseries_compact_page_list()
+#include "timeseries_compaction_merge.h"  // tsdb_record_ref_t
 #include "timeseries_flash_utils.h"       // tsdb_flash_write_byte()
 #include "timeseries_data.h"
 #include "timeseries_internal.h"
@@ -30,7 +32,9 @@ static const char *TAG = "TimeseriesExpiration";
  * Guarantee: after a run there is one horizon T such that no point older
  * than T survives and no point at or after T is removed, for every series,
  * whatever the record layout. (A point inserted while the run is in progress
- * may be older than T; it is expired by a later run.)
+ * may be older than T; it is expired by a later run.) The exception is a run
+ * that has to drop whole pages, see below: then the series end at different
+ * times.
  *
  * A run picks the smallest T whose removal is estimated to free the
  * requested bytes. T is found by a TSDB_EXPIRE_EDGES-way search: each pass
@@ -43,15 +47,14 @@ static const char *TAG = "TimeseriesExpiration";
  * removes at most the target plus the points at the chosen timestamp (and
  * the conservative trim charge below).
  *   - a record entirely before T is soft-deleted (as before);
- *   - a record entirely before T is soft-deleted (as before);
- *   - a record straddling T is trimmed: its points at or after T are written,
- *     with their original revisions, into one new page through the compaction
- *     writer and journal (existing record format), then the original is
- *     soft-deleted;
- *   - a record at or after T is untouched.
- * Trims are written and published first; nothing is deleted unless every trim
- * succeeded, so a failed trim leaves every record intact (its outputs are
- * given back as for a failed compaction). The pages that lost records are
+ *   - a record straddling T is trimmed: its page is rewritten without the points
+ *     before T, by the merge of a compaction (the points keep their revisions),
+ *     and the new page takes the place of the old one in the order of the pages;
+ *   - other records at or after T are untouched.
+ * The pages come in the order in which their data was written
+ * (timeseries_clearing.c): so a value goes before the one that replaced it, and
+ * does not show again meanwhile, nor if a trim fails: that leaves its page as it
+ * was, and nothing further is deleted. The pages that lost records are
  * then rewritten without them (timeseries_compact_page_list), which is what
  * returns space. The usage threshold only decides whether a run starts; a run
  * frees the requested bytes (reduction_threshold of the partition), as it
@@ -62,8 +65,10 @@ static const char *TAG = "TimeseriesExpiration";
  * Estimates are conservative: a trimmed record is charged a new record of
  * its kept fraction plus 25% and a fixed overhead. At most
  * TSDB_EXPIRE_MAX_TRIMS records are trimmed per round; if the horizon that
- * frees enough would need more, the largest horizon within that bound is
- * used and the next round continues.
+ * frees enough would need more, the largest horizon below it within that bound
+ * is used and the next round continues. If there is none, as with more series
+ * than the bound, the pages written first are dropped instead
+ * (tsdb_drop_oldest()).
  *
  * The horizon is not stored: every run recomputes it from the records.
  */
@@ -74,12 +79,24 @@ static const char *TAG = "TimeseriesExpiration";
 // Each refinement shrinks the step at least TSDB_EXPIRE_EDGES-fold; 128^10 > 2^64.
 #define TSDB_EXPIRE_MAX_REFINES 10
 
+// Makes the header's times those of the record's oldest and newest point. In a
+// record out of time order they are not: taken as they are, its newest points
+// could be expired as old ones. False if the record is not usable, or cannot be
+// read now.
+static bool oldest_and_newest(timeseries_db_t *db, uint32_t record_offset, timeseries_field_data_header_t *rec) {
+  uint64_t oldest, newest;
+  tsdb_record_order_t order = tsdb_record_oldest_newest(db, record_offset + sizeof(*rec), rec, &oldest, &newest);
+  rec->start_time = oldest;
+  rec->end_time = newest;
+  return order != TSDB_RECORD_FAILED && oldest <= newest;  // a damaged record goes by its header
+}
+
+// The record's start_time and end_time are those of its oldest and newest point.
 typedef bool (*record_visit_t)(void *ctx, uint32_t page_offset, const timeseries_page_header_t *page,
                                uint32_t record_offset, const timeseries_field_data_header_t *record);
 
 // Visit every live (not soft-deleted) record of every ACTIVE field-data page.
-// With `locked`, flash_write_mutex is held per page, so visitors may write.
-static bool visit_live_records(timeseries_db_t *db, bool locked, record_visit_t visit, void *ctx) {
+static bool visit_live_records(timeseries_db_t *db, record_visit_t visit, void *ctx) {
   timeseries_page_cache_iterator_t page_iter;
   if (!timeseries_page_cache_iterator_init(db, &page_iter)) return false;
   uint8_t *window = malloc(4096);
@@ -90,7 +107,6 @@ static bool visit_live_records(timeseries_db_t *db, bool locked, record_visit_t 
     if (hdr.magic_number != TIMESERIES_MAGIC_NUM || hdr.page_type != TIMESERIES_PAGE_TYPE_FIELD_DATA ||
         hdr.page_state != TIMESERIES_PAGE_STATE_ACTIVE)
       continue;
-    if (locked) tsdb_write_lock(db);
     timeseries_fielddata_iterator_t it;
     if (!timeseries_fielddata_iterator_init_window(db, page_offset, page_size, window, 4096, &it)) {
       ok = false;
@@ -98,13 +114,12 @@ static bool visit_live_records(timeseries_db_t *db, bool locked, record_visit_t 
       timeseries_field_data_header_t rec;
       while (ok && timeseries_fielddata_iterator_next(&it, &rec)) {
         if (!(rec.flags & TSDB_FIELDDATA_FLAG_DELETED)) continue;  // bit cleared = deleted
-        if (!rec.record_count || rec.start_time > rec.end_time) continue;  // not a usable record
+        if (!rec.record_count || !oldest_and_newest(db, page_offset + it.current_record_offset, &rec)) continue;
         ok = visit(ctx, page_offset, &hdr, it.current_record_offset, &rec);
       }
       if (it.read_error) ok = false;
       timeseries_fielddata_iterator_deinit(&it);
     }
-    if (locked && db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
   }
   timeseries_page_cache_iterator_deinit(&page_iter);
   free(window);
@@ -228,7 +243,7 @@ static bool evaluate_edges(timeseries_db_t *db, edges_t *e, uint64_t lo, uint64_
   uint64_t span = hi - lo;  // ceil(span / EDGES) without the wrapping add
   e->width = span / TSDB_EXPIRE_EDGES + (span % TSDB_EXPIRE_EDGES != 0);
   if (!e->width) e->width = 1;
-  if (!visit_live_records(db, false, visit_edges, e)) return false;
+  if (!visit_live_records(db, visit_edges, e)) return false;
   int64_t full = 0;
   for (size_t i = 0; i < TSDB_EXPIRE_EDGES; i++) {
     full += e->full_from[i];
@@ -237,18 +252,20 @@ static bool evaluate_edges(timeseries_db_t *db, edges_t *e, uint64_t lo, uint64_
   return true;
 }
 
-// Smallest edge freeing >= target within the trim bound; else the largest
-// edge within the bound that frees anything. False when none frees anything.
+// Smallest edge freeing >= target. If more records straddle it than one round
+// may trim, the largest edge below it that keeps the bound and frees anything:
+// never one above, however few straddle it. With more series than the bound,
+// that would be one near the newest point, and nearly all of the history would
+// go to free a few KiB. False when there is none.
 static bool pick_edge(const edges_t *e, const int64_t *freed, int64_t target, size_t *out, bool *met) {
-  for (size_t i = 0; i < TSDB_EXPIRE_EDGES; i++) {
-    if (e->straddlers[i] <= TSDB_EXPIRE_MAX_TRIMS && freed[i] >= target) {
-      *out = i;
-      *met = true;
-      return true;
-    }
+  size_t i = 0;
+  while (i < TSDB_EXPIRE_EDGES && freed[i] < target) i++;
+  *met = i < TSDB_EXPIRE_EDGES && e->straddlers[i] <= TSDB_EXPIRE_MAX_TRIMS;
+  if (*met) {
+    *out = i;
+    return true;
   }
-  *met = false;
-  for (size_t i = TSDB_EXPIRE_EDGES; i-- > 0;) {
+  while (i-- > 0) {
     if (e->straddlers[i] <= TSDB_EXPIRE_MAX_TRIMS && freed[i] > 0) {
       *out = i;
       return true;
@@ -273,12 +290,13 @@ static void narrow_bucket(const edges_t *e, size_t i, uint64_t *lo, uint64_t *hi
   }
 }
 
-// Choose the horizon for this round. False with *horizon = 0 when there is
-// nothing to expire.
-static bool choose_horizon(timeseries_db_t *db, int64_t target, uint64_t *horizon) {
+// Choose the horizon for this round; 0 when there is none. *crowded: because
+// more records straddle every useful one than a round may trim.
+static bool choose_horizon(timeseries_db_t *db, int64_t target, uint64_t *horizon, bool *crowded) {
   *horizon = 0;
+  *crowded = false;
   bounds_ctx_t b = {0};
-  if (!visit_live_records(db, false, visit_bounds, &b)) return false;
+  if (!visit_live_records(db, visit_bounds, &b)) return false;
   if (!b.records) return true;
   // The last edge (max_end + 1) removes everything and needs no trims. At
   // UINT64_MAX it saturates: a point there is never expired, the rest can be.
@@ -293,7 +311,9 @@ static bool choose_horizon(timeseries_db_t *db, int64_t target, uint64_t *horizo
   if (ok && pick_edge(e, freed, target, &i, &met)) {
     uint64_t t = edge_at(e, i);
     // When the target decided the edge, search its bucket again, narrowed to
-    // the records in it, until the step is 1 ms. A failed pass keeps t.
+    // the records in it, until the step is 1 ms. A coarse edge must not stand
+    // in for a finer search that finds none: with one time far from the rest,
+    // it lies behind all of the history.
     for (int pass = 0; met && e->width > 1 && pass < TSDB_EXPIRE_MAX_REFINES; pass++) {
       uint64_t a, z;
       narrow_bucket(e, i, &a, &z);
@@ -303,11 +323,19 @@ static bool choose_horizon(timeseries_db_t *db, int64_t target, uint64_t *horizo
       }
       size_t j;
       bool met2 = false;
-      if (!evaluate_edges(db, e, a, z, freed) || !pick_edge(e, freed, target, &j, &met2) || !met2) break;
+      ok = evaluate_edges(db, e, a, z, freed);
+      if (!ok || !pick_edge(e, freed, target, &j, &met2)) {
+        t = 0;
+        *crowded = ok;
+        break;
+      }
       i = j;
       t = edge_at(e, i);
+      met = met2;
     }
     *horizon = t;
+  } else if (ok) {
+    for (size_t k = 0; k < TSDB_EXPIRE_EDGES && !*crowded; k++) *crowded = e->straddlers[k] > TSDB_EXPIRE_MAX_TRIMS;
   }
   free(e);
   free(freed);
@@ -318,24 +346,51 @@ static bool choose_horizon(timeseries_db_t *db, int64_t target, uint64_t *horizo
 // Applying the horizon
 // ---------------------------------------------------------------------------
 
+// The pages with records that straddle the horizon.
 typedef struct {
   uint64_t horizon;
-  tsdb_record_ref_t *refs;
-  size_t count, capacity;
-  uint8_t level;
+  struct {
+    uint32_t offset, size, sequence;
+    uint8_t level;
+    size_t trimmed, deleted;  // records
+    int64_t freed;
+  } pages[TSDB_EXPIRE_MAX_TRIMS];
+  size_t count, records;
   bool overflow;
-} straddle_ctx_t;
+} trims_t;
+typedef typeof(((trims_t *)0)->pages[0]) trim_page_t;
+
+// Whether the data of the first page was written before that of the second:
+// < 0, 0 (the same page), > 0.
+static int compare_age(uint8_t level, uint32_t sequence, uint8_t other_level, uint32_t other_sequence) {
+  if (level != other_level) return level > other_level ? -1 : 1;
+  return sequence < other_sequence ? -1 : sequence > other_sequence;
+}
+
+static int compare_trims(const void *a, const void *b) {
+  const trim_page_t *x = a, *y = b;
+  return compare_age(x->level, x->sequence, y->level, y->sequence);
+}
 
 static bool visit_straddlers(void *p, uint32_t po, const timeseries_page_header_t *ph, uint32_t ro,
                              const timeseries_field_data_header_t *r) {
-  straddle_ctx_t *s = p;
-  if (!(r->start_time < s->horizon && r->end_time >= s->horizon)) return true;
-  if (s->count == s->capacity) {
-    s->overflow = true;
+  (void)ro;
+  trims_t *t = p;
+  if (!(r->start_time < t->horizon && r->end_time >= t->horizon)) return true;
+  if (t->records == TSDB_EXPIRE_MAX_TRIMS) {
+    t->overflow = true;
     return false;
   }
-  s->refs[s->count++] = (tsdb_record_ref_t){po, ph->sequence_num, ro, *r};
-  if (ph->field_data_level > s->level) s->level = ph->field_data_level;
+  t->records++;
+  if (!t->count || t->pages[t->count - 1].offset != po) {
+    memset(&t->pages[t->count], 0, sizeof(t->pages[0]));
+    t->pages[t->count].offset = po;
+    t->pages[t->count].size = ph->page_size;
+    t->pages[t->count].sequence = ph->sequence_num;
+    t->pages[t->count++].level = ph->field_data_level;
+  }
+  t->pages[t->count - 1].trimmed++;
+  t->pages[t->count - 1].freed += (int64_t)record_bytes(r) - trim_output_estimate(r, t->horizon);
   return true;
 }
 
@@ -364,7 +419,7 @@ static bool page_list_add(page_list_t *l, uint32_t page) {
 
 // Soft-delete one record: clear its DELETED bit (1 -> 0). Caller holds
 // flash_write_mutex. The record must still be the one that was found.
-static bool soft_delete(timeseries_db_t *db, const tsdb_record_ref_t *ref) {
+bool tsdb_soft_delete_record(timeseries_db_t *db, const tsdb_record_ref_t *ref) {
   uint32_t abs = ref->page_offset + ref->record_offset;
   timeseries_page_header_t page;
   timeseries_field_data_header_t now;
@@ -372,8 +427,8 @@ static bool soft_delete(timeseries_db_t *db, const tsdb_record_ref_t *ref) {
       esp_partition_read(db->partition, abs, &now, sizeof(now)) != ESP_OK)
     return false;
   if (page.magic_number != TIMESERIES_MAGIC_NUM || page.page_state != TIMESERIES_PAGE_STATE_ACTIVE ||
-      page.sequence_num != ref->page_sequence || memcmp(now.series_id, ref->header.series_id, 16) ||
-      now.start_time != ref->header.start_time || now.record_length != ref->header.record_length) {
+      tsdb_page_number(&page) != ref->page_sequence || memcmp(now.series_id, ref->header.series_id, 16) ||
+      now.record_count != ref->header.record_count || now.record_length != ref->header.record_length) {
     ESP_LOGW(TAG, "Record @0x%08" PRIx32 " changed since it was found; not deleted", abs);
     return false;
   }
@@ -383,70 +438,100 @@ static bool soft_delete(timeseries_db_t *db, const tsdb_record_ref_t *ref) {
 }
 
 typedef struct {
-  timeseries_db_t *db;
-  uint64_t horizon;
-  page_list_t *modified;
-  size_t deleted;
-  uint64_t freed;  // bytes of the records deleted
-  bool write_failed;
-} expire_ctx_t;
+  tsdb_record_ref_t ref;
+  uint8_t level;  // of its page
+} expired_record_t;
 
-// Visited with flash_write_mutex held for the page.
-static bool visit_expire(void *p, uint32_t po, const timeseries_page_header_t *ph, uint32_t ro,
-                         const timeseries_field_data_header_t *r) {
-  expire_ctx_t *x = p;
+typedef struct {
+  uint64_t horizon;
+  expired_record_t *records;  // all points older than the horizon
+  size_t count, capacity;
+} expired_t;
+
+static bool visit_expired(void *p, uint32_t po, const timeseries_page_header_t *ph, uint32_t ro,
+                          const timeseries_field_data_header_t *r) {
+  expired_t *x = p;
   if (r->end_time >= x->horizon) return true;
-  tsdb_record_ref_t ref = {po, ph->sequence_num, ro, *r};
-  if (!soft_delete(x->db, &ref)) {
-    x->write_failed = true;
-    return true;  // keep going; the run reports failure
+  if (x->count == x->capacity) {
+    size_t cap = x->capacity ? x->capacity * 2 : 64;
+    expired_record_t *grown = realloc(x->records, cap * sizeof(*grown));
+    if (!grown) return false;
+    x->records = grown;
+    x->capacity = cap;
   }
-  x->deleted++;
-  x->freed += record_bytes(r);
-  return page_list_add(x->modified, po);
+  x->records[x->count++] = (expired_record_t){{po, ph->sequence_num, ro, *r}, ph->field_data_level};
+  return true;
 }
 
-// One round at `horizon`. Returns false on any failure; nothing is deleted if
-// a trim cannot be written and published. *freed: bytes the round returns
-// (deleted records, less a conservative estimate of the trim outputs).
+// By the age of the page, in a page oldest points first.
+static int compare_expired(const void *a, const void *b) {
+  const expired_record_t *x = a, *y = b;
+  const int age = compare_age(x->level, x->ref.page_sequence, y->level, y->ref.page_sequence);
+  if (age) return age;
+  return x->ref.header.end_time < y->ref.header.end_time ? -1 : x->ref.header.end_time > y->ref.header.end_time;
+}
+
+// One round at `horizon`, page by page in the order in which their data was
+// written. A page with records that straddle it is rewritten from there on,
+// completely or not at all; in the others, expired records are deleted. Ends at
+// the first failure. *freed: bytes the round returns (deleted records, less a
+// conservative estimate of the trim outputs).
 static bool expire_before(timeseries_db_t *db, uint64_t horizon, page_list_t *modified, size_t *trimmed,
                           size_t *deleted, int64_t *freed) {
   *trimmed = *deleted = 0;
   *freed = 0;
-  straddle_ctx_t s = {.horizon = horizon, .capacity = TSDB_EXPIRE_MAX_TRIMS, .level = 1};
-  s.refs = malloc(s.capacity * sizeof(*s.refs));
-  if (!s.refs) return false;
-  bool ok = visit_live_records(db, false, visit_straddlers, &s) || s.overflow;
-  if (s.overflow) {
+  trims_t *trims = calloc(1, sizeof(*trims));
+  if (!trims) return false;
+  trims->horizon = horizon;
+  expired_t x = {.horizon = horizon};
+  bool ok = visit_live_records(db, visit_straddlers, trims) && visit_live_records(db, visit_expired, &x);
+  if (trims->overflow) {
     // Records were appended since the horizon was chosen; the next round
     // chooses again.
     ESP_LOGW(TAG, "More than %d records straddle the horizon; skipping this round", TSDB_EXPIRE_MAX_TRIMS);
-    free(s.refs);
-    return false;
   }
-  if (ok && s.count) {
-    tsdb_page_cache_snapshot_t *batch = tsdb_pagecache_begin_batch(db);
-    bool written = batch && tsdb_trim_stream_records(db, s.refs, s.count, horizon, s.level, batch);
-    if (!batch) {
-      ok = false;
+  // Expired records in the same pages go with the rewriting.
+  size_t left = 0;
+  for (size_t i = 0; ok && i < x.count; i++) {
+    size_t p = 0;
+    while (p < trims->count && trims->pages[p].offset != x.records[i].ref.page_offset) p++;
+    if (p == trims->count) {
+      x.records[left++] = x.records[i];
     } else {
-      tsdb_write_lock(db);
-      ok = tsdb_publish_rewrite_locked(db, batch, written);
-      // The kept points are live in the new page; now drop the originals.
-      for (size_t i = 0; ok && i < s.count; i++) {
-        if (!soft_delete(db, &s.refs[i]) || !page_list_add(modified, s.refs[i].page_offset)) ok = false;
-        else *freed += (int64_t)record_bytes(&s.refs[i].header) - trim_output_estimate(&s.refs[i].header, horizon);
-      }
-      if (db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
-      if (ok) *trimmed = s.count;
+      trims->pages[p].deleted++;
+      trims->pages[p].freed += record_bytes(&x.records[i].ref.header);
     }
   }
-  free(s.refs);
-  if (!ok) return false;
-  expire_ctx_t x = {.db = db, .horizon = horizon, .modified = modified};
-  ok = visit_live_records(db, true, visit_expire, &x) && !x.write_failed && !modified->oom;
-  *deleted = x.deleted;
-  *freed += (int64_t)x.freed;
+  x.count = left;
+  qsort(trims->pages, trims->count, sizeof(trims->pages[0]), compare_trims);
+  if (x.count) qsort(x.records, x.count, sizeof(*x.records), compare_expired);
+  for (size_t p = 0, i = 0; ok && (p < trims->count || i < x.count);) {
+    const trim_page_t *page = p < trims->count ? &trims->pages[p] : NULL;
+#define BEFORE_THE_PAGE(record) \
+  (!page || compare_age((record).level, (record).ref.page_sequence, page->level, page->sequence) < 0)
+    if (i == x.count || !BEFORE_THE_PAGE(x.records[i])) {
+      ok = tsdb_trim_page_held(db, page->offset, page->size, page->level, horizon);
+      if (!ok) break;
+      *trimmed += page->trimmed;
+      *deleted += page->deleted;
+      *freed += page->freed;
+      p++;
+      continue;
+    }
+    // A few at a time, so inserts can go on.
+    tsdb_write_lock(db);
+    for (size_t end = i + 32; ok && i < end && i < x.count && BEFORE_THE_PAGE(x.records[i]); i++) {
+      const tsdb_record_ref_t *ref = &x.records[i].ref;
+      ok = tsdb_soft_delete_record(db, ref) && page_list_add(modified, ref->page_offset);
+      if (!ok) break;
+      ++*deleted;
+      *freed += record_bytes(&ref->header);
+    }
+    if (db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
+#undef BEFORE_THE_PAGE
+  }
+  free(trims);
+  free(x.records);
   return ok;
 }
 
@@ -463,19 +548,20 @@ static bool get_usage_ratio(timeseries_db_t *db, float *out_ratio) {
   return true;
 }
 
-static bool expire_to_horizon(timeseries_db_t *db, uint32_t bytes_to_free) {
+// Lowers *left by what was freed. *crowded as in choose_horizon().
+static bool expire_to_horizon(timeseries_db_t *db, int64_t *left, bool *crowded) {
   bool ok = true;
   uint64_t previous = 0;
-  int64_t remaining = bytes_to_free;
-  for (int round = 0; round < TSDB_EXPIRE_MAX_ROUNDS && remaining > 0; round++) {
+  *crowded = false;
+  for (int round = 0; round < TSDB_EXPIRE_MAX_ROUNDS && *left > 0; round++) {
     uint64_t horizon = 0;
-    if (!choose_horizon(db, remaining, &horizon)) return false;
+    if (!choose_horizon(db, *left, &horizon, crowded)) return false;
     if (!horizon || horizon <= previous) break;  // nothing (more) to expire
     page_list_t modified = {0};
     size_t trimmed = 0, deleted = 0;
     int64_t freed = 0;
     ok = expire_before(db, horizon, &modified, &trimmed, &deleted, &freed);
-    remaining -= freed;
+    *left -= freed;
     ESP_LOGI(TAG, "Expiration round %d: horizon %" PRIu64 ", %zu record(s) trimmed, %zu deleted", round, horizon,
              trimmed, deleted);
     // Reclaim what was deleted, even after a partial failure.
@@ -507,6 +593,7 @@ bool timeseries_expiration_run(timeseries_db_t *db, float usage_threshold,
   if (!atomic_compare_exchange_strong(&db->compaction_in_progress, &expected, true)) return false;
   uint32_t bytes_to_free = (uint32_t)((float)db->partition->size * reduction_threshold);
   if (!bytes_to_free) bytes_to_free = 1;
+  tsdb_restore_time_order_held(db);
   bool ok = tsdb_expire_bytes_held(db, bytes_to_free);
   atomic_store(&db->compaction_in_progress, false);
   return ok;
@@ -515,34 +602,32 @@ bool timeseries_expiration_run(timeseries_db_t *db, float usage_threshold,
 // The calling task frees space: its allocations may use the reserves
 // (timeseries_data.h). Returns the previous holder, for exempt_end().
 static TaskHandle_t exempt_begin(timeseries_db_t *db) {
-  TaskHandle_t previous = atomic_load(&db->reserve_exempt_task);
-  atomic_store(&db->reserve_exempt_task, xTaskGetCurrentTaskHandle());
-  return previous;
+  return atomic_exchange(&db->maintenance_exempt, xTaskGetCurrentTaskHandle());
 }
 
 static void exempt_end(timeseries_db_t *db, TaskHandle_t previous) {
-  atomic_store(&db->reserve_exempt_task, previous);
+  atomic_store(&db->maintenance_exempt, previous);
 }
-
-// Dropped pages a run may need before its trims fit.
-#define TSDB_EXPIRE_MAX_DROPS 16
 
 bool tsdb_expire_bytes_held(timeseries_db_t *db, uint32_t bytes_to_free) {
   if (!db || !db->partition || !bytes_to_free) return false;
   TaskHandle_t previous = exempt_begin(db);
   uint32_t no_room = atomic_load(&db->no_room_count);
-  bool ok = expire_to_horizon(db, bytes_to_free);
+  int64_t left = bytes_to_free;
+  bool crowded = false;
+  bool ok = expire_to_horizon(db, &left, &crowded);
   // On a full, fragmented partition the trims may find no room even in the
-  // reserves; a failed trim deletes nothing. Dropping the oldest page needs no
-  // room: drop one and try again. (Other failures are reported as they are.)
-  for (int drops = 0; !ok && atomic_load(&db->no_room_count) != no_room && drops < TSDB_EXPIRE_MAX_DROPS;
-       drops++) {
-    no_room = atomic_load(&db->no_room_count);
-    bool dropped = false;
-    if (!tsdb_drop_oldest_page_held(db, &dropped) || !dropped) break;
-    tsdb_epoch_quiesce(db);
-    ESP_LOGW(TAG, "Expiration found no room for its trims; dropped the oldest page and retrying");
-    ok = expire_to_horizon(db, bytes_to_free);
+  // reserves; a failed trim deletes nothing. With more series than a round may
+  // trim, trims would write many times what they free. Dropping the oldest
+  // pages needs no room and writes next to nothing. (Other failures are
+  // reported as they are.) Space given up already that a running operation may
+  // still read is not made up for: a later run finds it free.
+  const bool short_of_room = !ok && atomic_load(&db->no_room_count) != no_room;
+  if (left > 0 && (short_of_room || (ok && crowded)) &&
+      !(tsdb_retired_pinned_by_others(db) &&
+        tsdb_usable_free_after_readers(db) >= tsdb_usable_free(db) + bytes_to_free)) {
+    size_t pages = 0;
+    ok = tsdb_drop_oldest(db, tsdb_usable_free_after_readers(db) + (uint32_t)left, SIZE_MAX, &pages, NULL) && pages;
   }
   exempt_end(db, previous);
   return ok;
@@ -637,252 +722,5 @@ bool tsdb_reclaim_deleted_held(timeseries_db_t *db, bool rewrite, uint32_t *recl
   exempt_end(db, previous);
   if (count) ESP_LOGI(TAG, "Reclaiming deleted records on %zu page(s)", count);
   free(pages);
-  return ok;
-}
-
-// ---------------------------------------------------------------------------
-// Dropping the oldest page
-// ---------------------------------------------------------------------------
-
-/*
- * Every record of the page whose newest point is oldest is deleted, and the
- * page is then reclaimed without a rewrite, so nothing is allocated: this
- * works however full and fragmented the partition is.
- *
- * Records of the same series that overlap a dropped record in time are
- * dropped with it (and so on, transitively): one of them may hold an older
- * revision of a point the dropped record replaced, which would otherwise be
- * visible again. They are deleted oldest page first, so a reset part way
- * leaves the newer revisions. Unlike a horizon run, the other series keep
- * their points older than the dropped page.
- */
-typedef struct {
-  uint32_t offset, sequence;
-  uint64_t newest;
-} page_age_t;
-
-typedef struct {
-  page_age_t *pages;
-  size_t count, capacity;
-  bool oom;
-} page_ages_t;
-
-static bool visit_page_age(void *p, uint32_t po, const timeseries_page_header_t *ph, uint32_t ro,
-                           const timeseries_field_data_header_t *r) {
-  (void)ro;
-  page_ages_t *a = p;
-  // Records are visited page by page.
-  if (a->count && a->pages[a->count - 1].offset == po) {
-    if (r->end_time > a->pages[a->count - 1].newest) a->pages[a->count - 1].newest = r->end_time;
-    return true;
-  }
-  if (a->count == a->capacity) {
-    size_t cap = a->capacity ? a->capacity * 2 : 64;
-    page_age_t *grown = realloc(a->pages, cap * sizeof(*grown));
-    if (!grown) {
-      a->oom = true;
-      return false;
-    }
-    a->pages = grown;
-    a->capacity = cap;
-  }
-  a->pages[a->count++] = (page_age_t){po, ph->sequence_num, r->end_time};
-  return true;
-}
-
-typedef struct {
-  uint32_t page;              // the page being dropped
-  tsdb_record_ref_t *refs;    // records to delete
-  size_t count, capacity;
-  bool grew, oom;
-} drop_set_t;
-
-static bool drop_set_has(const drop_set_t *d, uint32_t po, uint32_t ro) {
-  for (size_t i = 0; i < d->count; i++)
-    if (d->refs[i].page_offset == po && d->refs[i].record_offset == ro) return true;
-  return false;
-}
-
-static bool drop_set_add(drop_set_t *d, uint32_t po, const timeseries_page_header_t *ph, uint32_t ro,
-                         const timeseries_field_data_header_t *r) {
-  if (d->count == d->capacity) {
-    size_t cap = d->capacity ? d->capacity * 2 : 32;
-    tsdb_record_ref_t *grown = realloc(d->refs, cap * sizeof(*grown));
-    if (!grown) {
-      d->oom = true;
-      return false;
-    }
-    d->refs = grown;
-    d->capacity = cap;
-  }
-  d->refs[d->count++] = (tsdb_record_ref_t){po, ph->sequence_num, ro, *r};
-  d->grew = true;
-  return true;
-}
-
-static bool visit_drop_page(void *p, uint32_t po, const timeseries_page_header_t *ph, uint32_t ro,
-                            const timeseries_field_data_header_t *r) {
-  drop_set_t *d = p;
-  return po != d->page || drop_set_add(d, po, ph, ro, r);
-}
-
-static bool visit_drop_overlaps(void *p, uint32_t po, const timeseries_page_header_t *ph, uint32_t ro,
-                                const timeseries_field_data_header_t *r) {
-  drop_set_t *d = p;
-  if (drop_set_has(d, po, ro)) return true;
-  for (size_t i = 0; i < d->count; i++) {
-    const timeseries_field_data_header_t *x = &d->refs[i].header;
-    if (!memcmp(x->series_id, r->series_id, sizeof(r->series_id)) && r->start_time <= x->end_time &&
-        x->start_time <= r->end_time)
-      return drop_set_add(d, po, ph, ro, r);
-  }
-  return true;
-}
-
-static int compare_ref_age(const void *a, const void *b) {
-  uint32_t x = ((const tsdb_record_ref_t *)a)->page_sequence, y = ((const tsdb_record_ref_t *)b)->page_sequence;
-  return x < y ? -1 : x > y;
-}
-
-typedef struct {
-  const uint32_t *pages;
-  size_t count;
-  bool *live;
-} live_pages_t;
-
-static bool visit_live_pages(void *p, uint32_t po, const timeseries_page_header_t *ph, uint32_t ro,
-                             const timeseries_field_data_header_t *r) {
-  (void)ph;
-  (void)ro;
-  (void)r;
-  live_pages_t *l = p;
-  for (size_t i = 0; i < l->count; i++)
-    if (l->pages[i] == po) l->live[i] = true;
-  return true;
-}
-
-#define TSDB_DROP_MAX_PASSES 16
-
-bool tsdb_drop_oldest_page_held(timeseries_db_t *db, bool *dropped) {
-  if (dropped) *dropped = false;
-  if (!db || !db->partition) return false;
-  // Pages left without live records go first: no data is lost.
-  uint32_t reclaimed = 0;
-  if (tsdb_reclaim_deleted_held(db, false, &reclaimed) && reclaimed) {
-    if (dropped) *dropped = true;
-    return true;
-  }
-  TaskHandle_t previous = exempt_begin(db);
-  page_ages_t ages = {0};
-  drop_set_t d = {0};
-  page_list_t modified = {0};
-  bool *live = NULL;
-  bool ok = visit_live_records(db, false, visit_page_age, &ages) && !ages.oom;
-  if (!ok || !ages.count) goto done;
-
-  size_t oldest = 0;
-  for (size_t i = 1; i < ages.count; i++)
-    if (ages.pages[i].newest < ages.pages[oldest].newest ||
-        (ages.pages[i].newest == ages.pages[oldest].newest && ages.pages[i].sequence < ages.pages[oldest].sequence))
-      oldest = i;
-  d.page = ages.pages[oldest].offset;
-
-  ok = visit_live_records(db, false, visit_drop_page, &d) && !d.oom;
-  for (int pass = 0; ok && d.grew; pass++) {
-    if (pass == TSDB_DROP_MAX_PASSES) {
-      ESP_LOGW(TAG, "Overlapping records of page @0x%08" PRIx32 " did not settle; not dropping it", d.page);
-      ok = false;
-      break;
-    }
-    d.grew = false;
-    ok = visit_live_records(db, false, visit_drop_overlaps, &d) && !d.oom;
-  }
-  if (!ok || !d.count) goto done;
-
-  qsort(d.refs, d.count, sizeof(*d.refs), compare_ref_age);
-  tsdb_write_lock(db);
-  for (size_t i = 0; ok && i < d.count; i++)
-    ok = soft_delete(db, &d.refs[i]) && page_list_add(&modified, d.refs[i].page_offset);
-  if (db->flash_write_mutex) xSemaphoreGive(db->flash_write_mutex);
-  ESP_LOGI(TAG, "Dropped page @0x%08" PRIx32 ": %zu record(s) deleted on %zu page(s)", d.page, d.count,
-           modified.count);
-  if (dropped) *dropped = modified.count > 0;
-
-  // Reclaim the pages left without live records; a page that keeps some is
-  // rewritten by a later compaction (rewriting it now would allocate).
-  live = modified.count ? calloc(modified.count, sizeof(*live)) : NULL;
-  if (live) {
-    live_pages_t l = {modified.pages, modified.count, live};
-    if (visit_live_records(db, false, visit_live_pages, &l)) {
-      for (size_t i = 0; i < modified.count; i++)
-        if (!live[i] && !timeseries_compact_page_list(db, &modified.pages[i], 1)) ok = false;
-    }
-  }
-
-done:
-  free(live);
-  free(modified.pages);
-  free(d.refs);
-  free(ages.pages);
-  exempt_end(db, previous);
-  return ok;
-}
-
-// ---------------------------------------------------------------------------
-// Clearing space in the background
-// ---------------------------------------------------------------------------
-
-// Expiration frees in steps of at least this much, so the task does not wake
-// for every page an insert takes.
-#define TSDB_CLEAR_STEP (64 * 1024u)
-
-bool tsdb_clear_space_needed(timeseries_db_t *db) {
-  if (!db || !db->partition || !db->space.drop_oldest) return false;
-  if (db->space.clear_free && atomic_load(&db->usable_free) < db->space.clear_free) return true;
-  return db->space.max_usage_percent && (uint64_t)tsdb_pagecache_get_total_active_size(db) * 100 >
-                                            (uint64_t)db->partition->size * db->space.max_usage_percent;
-}
-
-static uint64_t clear_space_need(timeseries_db_t *db, uint32_t *out_usable) {
-  uint64_t need = 0;
-  uint32_t usable = tsdb_usable_free(db);
-  if (out_usable) *out_usable = usable;
-  if (db->space.clear_free && usable < db->space.clear_free) need = db->space.clear_free - usable;
-  if (db->space.max_usage_percent) {
-    uint64_t used = tsdb_pagecache_get_total_active_size(db);
-    uint64_t limit = (uint64_t)db->partition->size * db->space.max_usage_percent / 100;
-    if (used > limit && used - limit > need) need = used - limit;
-  }
-  return need;
-}
-
-bool tsdb_clear_space_held(timeseries_db_t *db) {
-  if (!db || !db->partition || !db->space.drop_oldest) return true;
-  uint32_t usable = 0;
-  uint64_t need = clear_space_need(db, &usable);
-  if (!need) return true;
-  // Deleted records first: reclaiming them loses no data.
-  uint32_t reclaimed = 0;
-  (void)tsdb_reclaim_deleted_held(db, true, &reclaimed);
-  if (reclaimed) {
-    tsdb_epoch_quiesce(db);
-    need = clear_space_need(db, &usable);
-    if (!need) return true;
-  }
-  need += TSDB_CLEAR_STEP;
-  if (need > db->partition->size) need = db->partition->size;
-  ESP_LOGI(TAG, "Clearing the oldest data: %" PRIu32 " KiB usable free, freeing %" PRIu32 " KiB", usable / 1024,
-           (uint32_t)(need / 1024));
-  uint32_t used_before = tsdb_pagecache_get_total_active_size(db);
-  bool ok = tsdb_expire_bytes_held(db, (uint32_t)need);
-  tsdb_epoch_quiesce(db);
-  // An expiration that could not place its trims frees nothing; dropping a
-  // page needs no space.
-  if (!ok || tsdb_pagecache_get_total_active_size(db) >= used_before) {
-    bool dropped = false;
-    ok = tsdb_drop_oldest_page_held(db, &dropped) && dropped;
-    tsdb_epoch_quiesce(db);
-  }
-  tsdb_usable_free(db);
   return ok;
 }
